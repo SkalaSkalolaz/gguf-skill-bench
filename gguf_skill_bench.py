@@ -3,14 +3,6 @@
 """
 gguf_skill_bench.py — стенд навыков GGUF-моделей: Go, HTML, агентный режим + скорость.
 
-Версия 2.3 (Этап 4: метрики и статистика, поверх этапов 1–2):
-- повторы с разными seed (--repeats/--temperature), mean±std и несмещённый pass@k; greedy — база
-- SkillW по весам сложности, разбивка easy/medium/hard, compile_rate Go, агентные steps/invalid/protocol
-- репродуцируемость: env (Go, драйвер/GPU, версия сервера, argv, timestamp) + сырые строки llama-bench
-- детерминизм (два запроса temp=0), --compare prev/results.tsv с подсветкой регрессий pp/tg
-- скорость: нативные timings /completion, warmup, --speed-reps (медиана); bench на глубинах и свип потоков
-- фоновый сэмплер VRAM: пик за всё время жизни сервера
-
 Запуск:
 ./gguf_skill_bench.py --self-test
 ./gguf_skill_bench.py ~/GGUF --quick
@@ -27,7 +19,7 @@ import argparse, datetime, hashlib, html.parser, json, math, os, platform, rando
 import statistics, subprocess, sys, tempfile, textwrap, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
-VERSION = "3.0b1"
+VERSION = "3.0b2"
 CATEGORIES = ("go", "html", "agent", "needle", "struct", "tools")
 DIFFICULTIES = ("easy", "medium", "hard")
 
@@ -1835,7 +1827,36 @@ def run_tools_task(chat, task, cfg, workroot):
     schema_ok = bool(fn) and parse_ok and validate_json_schema(
         parsed, (fn or {}).get("parameters") or {})[0]
     single = len(calls) == 1
-    name_ok = go
+    name_ok = got_name == task["want_tool"]
+    arg_acc = _arg_similarity(parsed, task["want_args"]) if parse_ok else 0.0
+    args_ok = parse_ok and arg_acc >= 1.0
+    valid_call = single and parse_ok and schema_ok and name_ok
+    ok = valid_call and args_ok
+    checks = {"call": True, "single": single, "parse": parse_ok,
+              "schema": schema_ok, "name": name_ok, "args": args_ok}
+    score = (0.1 + 0.1 * single + 0.1 * parse_ok + 0.2 * schema_ok
+             + 0.3 * name_ok + 0.2 * arg_acc)
+    detail = "tool=%s (ждали %s), args %.0f%%" % (
+        got_name or "–", task["want_tool"], 100 * arg_acc)
+    if not parse_ok:
+        detail += "; arguments не JSON-объект"
+    if not schema_ok:
+        detail += "; schema FAIL"
+    if not single:
+        detail += "; вызовов %d" % len(calls)
+    if not ok:
+        LOG.fail("tools %s: %s" % (task["id"], detail))
+    out = base_result(task, ok=ok, score=score, detail=detail, checks=checks,
+                      valid_call=valid_call, arg_accuracy=arg_acc,
+                      got_tool=got_name, got_args=parsed,
+                      want_tool=task["want_tool"], want_args=task["want_args"], **common)
+    out["transcript_file"] = _save_transcript(cfg, workroot, task["id"], {
+        "task": task["id"], "cat": "tools", "prompt": task["prompt"],
+        "tools": tools, "response": r.get("content") or "", "tool_calls": calls,
+        "got_tool": got_name, "got_args": parsed,
+        "want_tool": task["want_tool"], "want_args": task["want_args"],
+        "checks": checks, "arg_accuracy": arg_acc})
+    return out
 
 # ============================ Задания: Go ============================
 
@@ -2761,12 +2782,19 @@ def run_html_task(chat, task, cfg, workroot):
                        checks=ch, code=code[:12000], extract_diag=extract_diag,
                        dom_errors=dom.errors[:6], **common)
 
-def _save_transcript(cfg, task_id, payload):
+def _save_transcript(cfg, workroot, task_id, payload):
     """Сохраняет полный транскрипт задания в отдельный JSON. В results.json — только сводка."""
     out = Path(cfg.results_dir) / "transcripts"
     out.mkdir(parents=True, exist_ok=True)
-    p = out / ("%s.json" % task_id)
+    try:
+        rel = Path(workroot).resolve().relative_to(Path(cfg.workroot).resolve())
+        prefix = "_".join(rel.parts)
+    except Exception:
+        prefix = Path(workroot).name
+    name = ("%s_%s" % (prefix, task_id)) if prefix else task_id
+    p = out / ("%s.json" % name)
     p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return str(p)
 
 def run_agent_task(chat, task, cfg, workroot):
     ws = Path(workroot) / task["id"]; ws.mkdir(parents=True, exist_ok=True); task["setup"](ws)
@@ -2774,7 +2802,7 @@ def run_agent_task(chat, task, cfg, workroot):
         return base_result(task, status="skip", detail="go не найден в PATH")
     sb = Sandbox(ws, cfg.gocache, allow_go=task.get("go", False)); t0 = time.time()
     run = run_agent(chat, task, sb, cfg)
-    _save_transcript(cfg, task["id"], {
+    _save_transcript(cfg, workroot, task["id"], {
         "task": task["id"], "steps": run["steps"], "protocol": run["protocol"],
         "transcript": run["transcript"], "tool_calls": sb.calls,
         "final_files": {str(p.relative_to(sb.root)): p.read_text(errors="replace")[:4000]
@@ -3750,7 +3778,15 @@ def self_test(a):
               and _in_repeats_scope({"cat": "go", "difficulty": "hard"}, nsr)
               and not _in_repeats_scope({"cat": "go", "difficulty": "easy"}, nsr))
     
-        print("-" * 60)
+        print("-" * 60); print("Function-calling: грейд аргументов")
+        check("fc args: точное совпадение с нормализацией",
+              _arg_similarity({"city": "Казань", "units": "celsius"},
+                              {"city": "kazan", "units": "celsius"}) == 1.0)
+        check("fc args: лишний ключ штрафуется",
+              abs(_arg_similarity({"city": "Казань", "units": "celsius", "x": 1},
+                                  {"city": "Казань", "units": "celsius"}) - 2 / 3) < 1e-9)
+        check("fc args: дата нормализуется",
+              _fc_norm("2026-12-02T10:00:00") == _fc_norm("2026-12-02 10:00"))
     if fails:
         print("❌ Self-test провален: %d проверок" % len(fails))
         for f in fails:
