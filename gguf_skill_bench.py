@@ -1776,24 +1776,61 @@ def parse_bench_json(text):
             "build": e0.get("build_commit", "")}
 
 
+BENCH_NGL_FLAGS = ("-ngl", "--n-gpu-layers", "--gpu-layers")
+BENCH_LOAD_MARKERS = ("failed to load model", "out of memory", "cudamalloc",
+                      "failed to allocate", "unable to allocate", "cuda error",
+                      "unknown model architecture", "unsupported")
+
+def _bench_has_ngl(args):
+    return any(a.split("=", 1)[0] in BENCH_NGL_FLAGS for a in args)
+
+def _bench_failure_detail(r):
+    """Реальная причина падения из stderr: ключевые строки, без мусора
+    незакрытого JSON ('[') и пустых строк."""
+    lines = [l.strip() for l in (r["err"] or "").splitlines()
+             if l.strip() and l.strip() not in ("[", "]", ",")]
+    key = [l for l in lines if re.search(
+        r"error|out of memory|cuda|alloc|architecture|unsupported|failed", l, re.I)]
+    return " | ".join((key or lines)[-6:])[:400]
+
 def run_llama_bench(cfg, model_path):
-    """Один прогон llama-bench на модель: pp512/tg128, BENCH_REPS повторов.
-    Запускается ДО старта llama-server, чтобы модель не делила VRAM."""
+    """llama-bench ДО старта сервера. При failed to load model (обычно OOM:
+    дефолт llama-bench -ngl 99 = вся модель в VRAM) пробует лесенку -ngl,
+    как сервер. Причина падения берётся из stderr, а не из JSON."""
     if not cfg.bench_bin:
         return {"error": "llama-bench не найден (--bench-bin)"}
-    argv = [cfg.bench_bin, "-m", str(model_path),
+    base = [cfg.bench_bin, "-m", str(model_path),
             "-p", str(BENCH_PP), "-n", str(BENCH_TG),
-            "-r", str(BENCH_REPS), "-o", "json"] + cfg.bench_extra
-    t0 = time.time()
-    r = run_cmd(argv, timeout=BENCH_TIMEOUT)
-    sp = parse_bench_json(r["out"] or "")
-    sp["elapsed"] = time.time() - t0
-    sp["bench_argv"] = argv
-    if sp.get("error"):
-        tail = ((r["err"] or "") + "\n" + (r["out"] or "")).strip().splitlines()[-3:]
-        sp["error"] += " (rc=%s)%s" % (r["rc"], ": " + " | ".join(tail)[:160] if tail else "")
+            "-r", str(BENCH_REPS), "-o", "json"]
+    extras = [cfg.bench_extra]
+    if not _bench_has_ngl(cfg.bench_extra):
+        extras += [cfg.bench_extra + ["-ngl", str(n)]
+                   for n in cfg.ngl_ladder if n < 999]
+    sp = {"error": "llama-bench не запускался"}
+    for i, extra in enumerate(extras):
+        argv = base + extra
+        t0 = time.time()
+        r = run_cmd(argv, timeout=BENCH_TIMEOUT)
+        sp = parse_bench_json(r["out"] or "") if r["rc"] == 0 else {}
+        sp["elapsed"] = time.time() - t0
+        sp["bench_argv"] = argv
+        sp["rc"] = r["rc"]
+        if r["rc"] == 0 and not sp.get("error"):
+            if i:
+                sp["ngl_fallback"] = extra[-1]
+                LOG.say("  ⏱ llama-bench: измерено с -ngl %s (дефолтный оффлоад не влез)"
+                        % extra[-1])
+            return sp
+        detail = _bench_failure_detail(r)
+        load_fail = any(m in (r["err"] or "").lower() for m in BENCH_LOAD_MARKERS)
+        sp["error"] = detail or sp.get("error") or "llama-bench без вывода"
+        sp["load_error"] = load_fail
+        if not load_fail or _bench_has_ngl(extra) or i == len(extras) - 1:
+            sp["error"] += " (rc=%s)" % r["rc"]
+            return sp
+        LOG.warn("llama-bench: загрузка не удалась — пробую -ngl %s (%d/%d)"
+                 % (extras[i + 1][-1], i + 1, len(extras) - 1))
     return sp
-
 
 # ============================ Go: окружение и грейд ============================
 def go_bin():
