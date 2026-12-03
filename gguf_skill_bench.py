@@ -1851,13 +1851,16 @@ def run_llama_bench(cfg, model_path):
 
     n_work, sp_best = best
     # фаза 2: подъём с шагом 1 до последней рабочей ступени (не выше `upper`)
-    for n in range(n_work + 1, upper):
-        sp, ok = attempt(cfg.bench_extra + ["-ngl", str(n)])
+
+    lo, hi = n_work, upper
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        sp, ok = attempt(cfg.bench_extra + ["-ngl", str(mid)])
         if ok:
-            sp_best, n_work = sp, n
+            lo, sp_best = mid, sp
         else:
-            break
-    sp_best["ngl_fallback"] = str(n_work)
+            hi = mid
+    n_work = lo
     if n_work != best[0]:
         LOG.say("  ⏱ llama-bench: оптимум -ngl %d (лесенка нашла %d)"
                 % (n_work, best[0]))
