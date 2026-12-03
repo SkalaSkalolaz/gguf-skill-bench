@@ -26,7 +26,7 @@ import argparse, datetime, hashlib, html.parser, json, math, os, platform, rando
 import statistics, subprocess, sys, tempfile, textwrap, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
-VERSION = "3.0b6"
+VERSION = "3.0b7"
 CATEGORIES = ("go", "html", "agent", "needle", "struct", "tools", "plan", "verify", "step", "msgs", "ru")
 DIFFICULTIES = ("easy", "medium", "hard")
 ROLE_CATEGORIES = {
@@ -1411,8 +1411,7 @@ def run_step_task(chat, task, cfg, workroot):
         "protocol": run["protocol"], "transcript": run["transcript"],
         "final_text": run.get("final_text") or "", "sh_commands": sb.sh_cmds,
         "checks": g["checks"],
-        "final_files": {str(p.relative_to(sb.root)): p.read_text(errors="replace")[:4000]
-                        for p in sb.root.rglob("*") if p.is_file()}})
+        "final_files": _transcript_files(sb.root)})
     return out
 
 # ============================ Категория msgs: нативный Anthropic API ============================
@@ -4301,19 +4300,56 @@ def run_html_task(chat, task, cfg, workroot):
                        checks=ch, code=code[:12000], extract_diag=extract_diag,
                        dom_errors=dom.errors[:6], **common)
 
-def _save_transcript(cfg, workroot, task_id, payload):
-    """Сохраняет полный транскрипт задания в отдельный JSON. В results.json — только сводка."""
-    out = Path(cfg.results_dir) / "transcripts"
-    out.mkdir(parents=True, exist_ok=True)
+def _transcript_files(root, cap=4000, max_files=200):
+    """Снимок файлов песочницы для транскрипта: без служебных каталогов,
+    без бинарников, с ограничением числа и размера. Никогда не бросает."""
+    out = {}
+    root = Path(root)
     try:
-        rel = Path(workroot).resolve().relative_to(Path(cfg.workroot).resolve())
-        prefix = "_".join(rel.parts)
-    except Exception:
-        prefix = Path(workroot).name
-    name = ("%s_%s" % (prefix, task_id)) if prefix else task_id
-    p = out / ("%s.json" % name)
-    p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    return str(p)
+        paths = sorted(p for p in root.rglob("*") if p.is_file())
+    except OSError:
+        return out
+    for p in paths[:max_files]:
+        try:
+            rel = p.relative_to(root)
+            if any(part.startswith(".") for part in rel.parts):
+                continue                      # .gopath, .gocache, .git …
+            data = p.read_bytes()[:cap]
+            if b"\0" in data[:512]:
+                continue                      # бинарный
+            out[str(rel)] = data.decode("utf-8", "replace")
+        except OSError:
+            continue
+    return out
+
+
+def _save_transcript(cfg, workroot, task_id, payload):
+    """Сохраняет полный транскрипт задания в отдельный JSON. В results.json — только сводка.
+
+    Никогда не бросает: сбой журналирования — дефект стенда, а не провал модели.
+    Иначе исключение уходит в main, становится status="error" (INFRA_STATUSES)
+    и обнуляет УЖЕ измеренный результат. Возвращает путь или None.
+    """
+    try:
+        out = Path(cfg.results_dir) / "transcripts"
+        out.mkdir(parents=True, exist_ok=True)
+        try:
+            rel = Path(workroot).resolve().relative_to(Path(cfg.workroot).resolve())
+            prefix = "_".join(rel.parts)
+        except Exception:
+            prefix = Path(workroot).name
+        name = ("%s_%s" % (prefix, task_id)) if prefix else task_id
+        name = re.sub(r"[^A-Za-z0-9._-]+", "_", name)   # никакой traversal в имени
+        p = out / ("%s.json" % name)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2, default=str),
+            encoding="utf-8")
+        os.replace(tmp, p)                              # атомарно, как journal.go
+        return str(p)
+    except Exception as e:
+        LOG.warn("транскрипт %s не сохранён: %s: %s" % (task_id, type(e).__name__, e))
+        return None
 
 def run_agent_task(chat, task, cfg, workroot):
     ws = Path(workroot) / task["id"]; ws.mkdir(parents=True, exist_ok=True); task["setup"](ws)
@@ -4324,8 +4360,7 @@ def run_agent_task(chat, task, cfg, workroot):
     _save_transcript(cfg, workroot, task["id"], {
         "task": task["id"], "steps": run["steps"], "protocol": run["protocol"],
         "transcript": run["transcript"], "tool_calls": sb.calls,
-        "final_files": {str(p.relative_to(sb.root)): p.read_text(errors="replace")[:4000]
-                        for p in sb.root.rglob("*") if p.is_file()},
+        "final_files": _transcript_files(sb.root),
     })
     if run.get("infra"):
         return base_result(task, status="infra_error", detail=run["infra"],
@@ -5893,6 +5928,48 @@ def self_test(a):
     check("verdicts: tok/s ниже минимума режет interactive",
           rv["interactive"]["verdict"] != "good"
           and any("tok/s" in x for x in rv["interactive"]["reasons"]))
+    print("-" * 60); print("Транскрипты (_save_transcript)")
+    tr_root = td / "tr_work"; tr_root.mkdir(parents=True, exist_ok=True)
+    tr_out  = td / "tr_out";  tr_out.mkdir(parents=True, exist_ok=True)
+    trcfg = argparse.Namespace(results_dir=tr_out, workroot=tr_root)
+    wr_a   = tr_root / "model-a"; wr_a.mkdir(parents=True, exist_ok=True)
+    wr_rep = wr_a / "rep1";       wr_rep.mkdir(parents=True, exist_ok=True)
+
+    p1 = _save_transcript(trcfg, wr_a,   "needle_16k", {"prompt": "x", "ok": True})
+    p2 = _save_transcript(trcfg, wr_rep, "needle_16k", {"prompt": "y", "ok": False})
+    check("транскрипт записан и читается",
+          p1 is not None and json.loads(Path(p1).read_text(encoding="utf-8"))["ok"])
+    check("greedy и rep1 не затирают друг друга",
+          p1 != p2 and Path(p1).is_file() and Path(p2).is_file())
+    check("нет .tmp после записи",
+          not list((tr_out / "transcripts").glob("*.tmp")))
+
+    class _Unserializable:
+        pass
+    p3 = _save_transcript(trcfg, wr_a, "weird",
+                          {"obj": _Unserializable(), "path": Path("/tmp")})
+    check("несериализуемое не роняет запись (default=str)", p3 is not None)
+
+    p4 = _save_transcript(trcfg, wr_a, "../evil/id", {"x": 1})
+    check("имя файла санитизировано",
+          p4 is not None and Path(p4).parent == tr_out / "transcripts")
+
+    (td / "no_such").write_text("file, not dir", encoding="utf-8")
+    badcfg = argparse.Namespace(results_dir=td / "no_such" / "deep", workroot=tr_root)
+    _warn, LOG.warn = LOG.warn, lambda m: None      # ожидаемое предупреждение глушим
+    p5 = _save_transcript(badcfg, wr_a, "t", {"x": 1})
+    LOG.warn = _warn
+    check("сбой записи возвращает None, а не бросает", p5 is None)
+
+    fws = td / "tr_files"; fws.mkdir(parents=True, exist_ok=True)
+    (fws / "a.go").write_text("package skill\n", encoding="utf-8")
+    (fws / "bin").write_bytes(b"a\x00b")
+    (fws / ".gopath").mkdir(exist_ok=True)
+    (fws / ".gopath" / "junk").write_text("x" * 10000, encoding="utf-8")
+    snap = _transcript_files(fws)
+    check("снимок файлов: только полезные тексты",
+          "a.go" in snap and "bin" not in snap and ".gopath/junk" not in snap,
+          str(sorted(snap)))
     if fails:
         print("❌ Self-test провален: %d проверок" % len(fails))
         for f in fails:
@@ -6451,19 +6528,26 @@ def main():
                 gctx, _ = srv.kv()
                 if gctx:
                     cfg.ctx_tokens = gctx
+                streak = 0                       # ← счётчик на КАЖДУЮ группу, не на модель
             for t in gtasks:
                 if not srv.alive():
                     res = infra_result(t, "процесс сервера завершился")
                 elif streak >= cfg.infra_abort:
-                    res = infra_result(t, "пропуск: %d infra-сбоев подряд" % streak)
+                    # skip, а не infra: пропуск не должен кормить счётчик
+                    res = base_result(t, status="skip",
+                                      detail="категория прервана: %d infra-сбоев подряд" % streak)
                 else:
                     try:
                         res = run_task_with_repeats(chat, t, cfg, wr)
                     except Exception as e:
                         res = base_result(t, status="error",
                                           detail="%s: %s" % (type(e).__name__, e))
-                streak = streak + 1 if res["status"] in INFRA_STATUSES else 0
+                if res["status"] in INFRA_STATUSES:
+                    streak += 1
+                elif res["status"] != "skip":
+                    streak = 0               # skip нейтрален: не успех и не сбой
                 row["tasks"].append(res)
+
                 mark = "✅" if res["ok"] else ("⏭" if res["status"] == "skip" else
                       ("⚠" if res["status"] in INFRA_STATUSES else "❌"))
                 extra_s = " [%s, шагов %s, вызовов %s]" % (res.get("protocol", "?"), res.get("steps", "?"),
