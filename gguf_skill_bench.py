@@ -1680,20 +1680,22 @@ def ask_code(chat, messages, max_tokens, cfg, tools=None, response_format=None):
 
 
 # ============================ Скорость: llama-bench ============================
+
 def resolve_bench_bin(name, server_bin):
-    """llama-bench из PATH/пути; запасной вариант — рядом с llama-server."""
-    p = shutil.which(name)
-    if p:
-        return p
+    """Явный путь/имя — из PATH. Для дефолтного имени сначала ищем
+    llama-bench РЯДОМ с llama-server (та же сборка), потом PATH."""
     sb = shutil.which(server_bin) or server_bin
     try:
         cand = Path(sb).expanduser().resolve().parent / "llama-bench"
     except OSError:
-        return ""
-    if cand.is_file() and os.access(str(cand), os.X_OK):
-        return str(cand)
-    return ""
-
+        cand = None
+    adjacent = str(cand) if cand and cand.is_file() and os.access(str(cand), os.X_OK) else ""
+    if name == DEFAULT_BENCH_BIN and adjacent:
+        return adjacent
+    p = shutil.which(name)
+    if p:
+        return p
+    return adjacent
 
 def bench_args_from_server_args(args):
     """Пробрасывает в llama-bench только параметры, влияющие на скорость:
@@ -1825,7 +1827,7 @@ def run_llama_bench(cfg, model_path):
         load_fail = any(m in (r["err"] or "").lower() for m in BENCH_LOAD_MARKERS)
         sp["error"] = detail or sp.get("error") or "llama-bench без вывода"
         sp["load_error"] = load_fail
-        if not load_fail or _bench_has_ngl(extra) or i == len(extras) - 1:
+        if not load_fail or _bench_has_ngl(cfg.bench_extra) or i == len(extras) - 1:
             sp["error"] += " (rc=%s)" % r["rc"]
             return sp
         LOG.warn("llama-bench: загрузка не удалась — пробую -ngl %s (%d/%d)"
@@ -4649,6 +4651,9 @@ def self_test(a):
         check("bench: значения через =",
               bench_args_from_server_args(["--cache-type-k=q8_0", "-ngl=40"])
               == ["-ctk", "q8_0", "-ngl", "40"])
+        check("bench: причина падения из stderr, без '['",
+              "failed to load model" in _bench_failure_detail(
+                  {"err": "llama_bench: error: failed to load model 'x'\n"}))
         c = Chat("http://127.0.0.1:1", "m")
         check("chat: неизвестная скорость → щедрый таймаут", c._timeout(1200) >= 1200)
         c.set_tps(50.0)
