@@ -1796,20 +1796,17 @@ def _bench_failure_detail(r):
     return " | ".join((key or lines)[-6:])[:400]
 
 def run_llama_bench(cfg, model_path):
-    """llama-bench ДО старта сервера. При failed to load model (обычно OOM:
-    дефолт llama-bench -ngl 99 = вся модель в VRAM) пробует лесенку -ngl,
-    как сервер. Причина падения берётся из stderr, а не из JSON."""
+    """llama-bench ДО старта сервера.
+    Фаза 1 — грубая лесенка -ngl вниз до первой ступени, где модель влезает в VRAM.
+    Фаза 2 — подъём с шагом 1 от найденной рабочей ступени до последней рабочей,
+             чтобы не потерять оптимальную точку оффлоада."""
     if not cfg.bench_bin:
         return {"error": "llama-bench не найден (--bench-bin)"}
     base = [cfg.bench_bin, "-m", str(model_path),
             "-p", str(BENCH_PP), "-n", str(BENCH_TG),
             "-r", str(BENCH_REPS), "-o", "json"]
-    extras = [cfg.bench_extra]
-    if not _bench_has_ngl(cfg.bench_extra):
-        extras += [cfg.bench_extra + ["-ngl", str(n)]
-                   for n in cfg.ngl_ladder if n < 999]
-    sp = {"error": "llama-bench не запускался"}
-    for i, extra in enumerate(extras):
+
+    def attempt(extra):
         argv = base + extra
         t0 = time.time()
         r = run_cmd(argv, timeout=BENCH_TIMEOUT)
@@ -1817,22 +1814,57 @@ def run_llama_bench(cfg, model_path):
         sp["elapsed"] = time.time() - t0
         sp["bench_argv"] = argv
         sp["rc"] = r["rc"]
-        if r["rc"] == 0 and not sp.get("error"):
-            if i:
-                sp["ngl_fallback"] = extra[-1]
-                LOG.say("  ⏱ llama-bench: измерено с -ngl %s (дефолтный оффлоад не влез)"
-                        % extra[-1])
-            return sp
-        detail = _bench_failure_detail(r)
-        load_fail = any(m in (r["err"] or "").lower() for m in BENCH_LOAD_MARKERS)
-        sp["error"] = detail or sp.get("error") or "llama-bench без вывода"
-        sp["load_error"] = load_fail
-        if not load_fail or _bench_has_ngl(cfg.bench_extra) or i == len(extras) - 1:
-            sp["error"] += " (rc=%s)" % r["rc"]
-            return sp
-        LOG.warn("llama-bench: загрузка не удалась — пробую -ngl %s (%d/%d)"
-                 % (extras[i + 1][-1], i + 1, len(extras) - 1))
-    return sp
+        ok = r["rc"] == 0 and not sp.get("error")
+        if not ok:
+            sp["error"] = (_bench_failure_detail(r) or sp.get("error")
+                           or "llama-bench без вывода")
+            sp["load_error"] = any(m in (r["err"] or "").lower()
+                                   for m in BENCH_LOAD_MARKERS)
+        return sp, ok
+
+    # дефолт: как сервер (без -ngl = вся модель в VRAM)
+    sp, ok = attempt(cfg.bench_extra)
+    if ok:
+        return sp
+    if _bench_has_ngl(cfg.bench_extra) or not sp.get("load_error"):
+        sp["error"] += " (rc=%s)" % sp.get("rc")
+        return sp
+
+    ladder = [n for n in cfg.ngl_ladder if n < 999]
+    upper = 99          # дефолт не влез → верхняя граница = все слои
+    best, last = None, sp
+    for i, n in enumerate(ladder):
+        sp, ok = attempt(cfg.bench_extra + ["-ngl", str(n)])
+        if ok:
+            best = (n, sp)
+            break
+        last = sp
+        if not sp.get("load_error"):
+            break
+        upper = n
+        if i + 1 < len(ladder):
+            LOG.warn("llama-bench: загрузка не удалась — пробую -ngl %d (%d/%d)"
+                     % (ladder[i + 1], i + 1, len(ladder)))
+    if best is None:
+        last["error"] += " (rc=%s)" % last.get("rc")
+        return last
+
+    n_work, sp_best = best
+    # фаза 2: подъём с шагом 1 до последней рабочей ступени (не выше `upper`)
+    for n in range(n_work + 1, upper):
+        sp, ok = attempt(cfg.bench_extra + ["-ngl", str(n)])
+        if ok:
+            sp_best, n_work = sp, n
+        else:
+            break
+    sp_best["ngl_fallback"] = str(n_work)
+    if n_work != best[0]:
+        LOG.say("  ⏱ llama-bench: оптимум -ngl %d (лесенка нашла %d)"
+                % (n_work, best[0]))
+    else:
+        LOG.say("  ⏱ llama-bench: измерено с -ngl %d (дефолтный оффлоад не влез)"
+                % n_work)
+    return sp_best
 
 # ============================ Go: окружение и грейд ============================
 def go_bin():
