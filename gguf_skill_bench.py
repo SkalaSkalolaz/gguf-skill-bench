@@ -14,15 +14,26 @@ LLAMA_EXTRA_ARGS="-c 16384 -np 1 --reasoning off" ./gguf_skill_bench.py ~/GGUF
 ./gguf_skill_bench.py ~/GGUF --repeats 3 --temperature 0.7 --speed-reps 3
 ./gguf_skill_bench.py ~/GGUF --bench-depths 0,4096,8192 --bench-threads-list "8 16"
 ./gguf_skill_bench.py ~/GGUF --compare prev/results.tsv --regress-threshold 5
+./gguf_skill_bench.py ~/GGUF --only plan,verify          # контракты llama-runner
+./gguf_skill_bench.py ~/GGUF --only plan --no-plan-exec  # без исполнения verify
+./gguf_skill_bench.py ~/GGUF --only step        # one-shot исполнитель (prior/retry/summary)
+./gguf_skill_bench.py ~/GGUF --only msgs        # нативный Anthropic /v1/messages + SSE
+./gguf_skill_bench.py ~/GGUF --only ru                 # качество русского текста
+./gguf_skill_bench.py ~/GGUF --role planner            # отбор под планировщик
+./gguf_skill_bench.py ~/GGUF --cat-args "plan=--reasoning on --reasoning-budget 256"
 """
 import argparse, datetime, hashlib, html.parser, json, math, os, platform, random, re, shlex, shutil, signal, socket
 import statistics, subprocess, sys, tempfile, textwrap, threading, time, urllib.error, urllib.request
 from pathlib import Path
 
-VERSION = "3.0b2"
-CATEGORIES = ("go", "html", "agent", "needle", "struct", "tools")
+VERSION = "3.0b6"
+CATEGORIES = ("go", "html", "agent", "needle", "struct", "tools", "plan", "verify", "step", "msgs", "ru")
 DIFFICULTIES = ("easy", "medium", "hard")
-
+ROLE_CATEGORIES = {
+    "planner": ("plan", "verify", "struct", "needle"),
+    "executor": ("step", "go", "agent"),
+    "interactive": ("msgs", "tools", "agent", "html"),
+}
 SKIP_STATUSES = {"skip"}
 INFRA_STATUSES = {"infra_error", "error"}
 EXCLUDED_STATUSES = SKIP_STATUSES | INFRA_STATUSES
@@ -67,8 +78,9 @@ class Log:
 LOG = Log()
 
 
-def run_cmd(argv, cwd=None, timeout=60, extra_env=None, input_text=None):
-    e = dict(os.environ)
+def run_cmd(argv, cwd=None, timeout=60, extra_env=None, input_text=None,
+            preexec_fn=None, env=None):
+    e = dict(env) if env is not None else dict(os.environ)
     if extra_env:
         e.update(extra_env)
     try:
@@ -76,7 +88,8 @@ def run_cmd(argv, cwd=None, timeout=60, extra_env=None, input_text=None):
             argv, cwd=str(cwd) if cwd else None, env=e,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             stdin=(subprocess.PIPE if input_text is not None else subprocess.DEVNULL),
-            start_new_session=True, text=True, errors="replace")
+            start_new_session=True, text=True, errors="replace",
+            preexec_fn=preexec_fn)
     except FileNotFoundError:
         return {"rc": 127, "out": "", "err": "не найден: %s" % argv[0], "timeout": False}
     try:
@@ -163,6 +176,26 @@ def parse_weights(s):
         LOG.warn("веса '%s' не разобраны — использую 1,2,3" % s)
         w = [1.0, 2.0, 3.0]
     return dict(zip(DIFFICULTIES, w))
+
+def parse_cat_args(s):
+    """--cat-args: 'plan=--reasoning on --reasoning-budget 256;verify=-c 8192'.
+    Группы разделены ';', аргументы внутри группы — shlex. Неизвестные категории
+    и фрагменты без '=' отбрасываются с предупреждением."""
+    out = {}
+    for part in (s or "").split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        if "=" not in part:
+            LOG.warn("--cat-args: фрагмент без '=' пропущен: %s" % part)
+            continue
+        cat, args = part.split("=", 1)
+        cat = cat.strip()
+        if cat not in CATEGORIES:
+            LOG.warn("--cat-args: неизвестная категория %s — пропущена" % cat)
+            continue
+        out[cat] = shlex.split(args)
+    return out
 
 def cmd_text(argv, timeout=15):
     r = run_cmd(argv, timeout=timeout)
@@ -308,6 +341,1440 @@ def offload_args(preset, feats):
             LOG.warn("сервер без -ncmoe: экспертный оффлоад не воспроизводится, только ngl")
             p["ncmoe"] = 0
     return args, p
+
+# ============================ Контракты llama-runner (Фаза 1) ============================
+# Дословные порты internal/planner, internal/preflight, internal/orchestrator.
+# Пин версии: при обновлении llama-runner сверить строки и поднять RUNNER_PIN.
+RUNNER_PIN = "1.11.4"
+MAX_STEPS = 32                 # planner/plan.go
+PLANNER_MAX_TOKENS = 4096      # planner/planner.go defaultMaxTokens
+PLANNER_REPAIRS = 1            # planner/planner.go maxRepairs
+SUMMARY_MIN_RUNES = 40         # orchestrator/step.go
+SUMMARY_CAP = 300
+ARTIFACT_CAP = 4096
+ARTIFACT_SAMPLE = 512
+PRIOR_CAP = 8                  # orchestrator.go priorContextCap
+
+DANGEROUS_PATTERNS = ["rm -rf", "sudo", "git push", "git reset --hard",
+                      "mkfs", "dd if=", "shutdown", "reboot"]
+SHELL_BUILTINS = {
+    "test", "[", "]", "echo", "printf", "cd", "true", "false", "read", "set",
+    "export", "local", "eval", "exec", "shift", "trap", "umask", "unset",
+    "wait", "return", "break", "continue", "if", "then", "else", "fi", "for",
+    "while", "do", "done", "case", "esac", "!", "{", "}", "(", ")", ":",
+    ".", "source",
+}
+
+# planner/prompt.go: raw-строка правил. @MAX_STEPS@ подставляется функцией.
+PLANNER_RULES = r"""
+Rules:
+- Assign every step to one alias from the list; pick the model whose description fits the step.
+- Only one model is loaded at a time and switching is expensive: group steps by model, do not alternate models step by step.
+- "parallel" is the hard limit of agents running at once on that model; steps on the same model may run in parallel only if independent.
+- Express ordering with depends_on; steps without dependencies may run in parallel.
+- Roles are adaptive: architect, coder, tester, reviewer, researcher, author, editor, ...
+- Every step must name a verifiable artifact (file, report, test). The "verify" field must be an executable shell command — the executor runs it with sh -c and the step passes only if it exits 0. Natural-language descriptions are NOT executable and will fail.
+- When project context is given, use its languages, paths and suggested verify commands; never invent a toolchain the project does not have.
+- Match the verify command to the task's language and tooling. Read the goal and the project context: file extensions (.go/.py/.rs/.ts), explicit language mentions ("in Go", "in Python"), imports. Never emit "go build"/"go test" for a non-Go task, "python -m pytest" for a non-Python task, etc. If the language is not stated and cannot be inferred, prefer a language-neutral check: "test -f X && wc -l X" or "grep -qE 'pattern' X".
+- Language-specific verify examples: Go — "go build ./... && go test ./..."; Python — "python -m pytest -q" or "python3 script.py"; Rust — "cargo build && cargo test"; TypeScript/JS — "npm test" or "npx tsc --noEmit"; shell — "bash -n script.sh"; C/C++ — "make && make test". Pick ONE that matches the task.
+- Non-code tasks (README, technical writing, research reports, fiction) still need an executable verify that checks CONTENT and returns non-zero when the content is wrong or missing. Examples: "grep -qE '^#+ Chapter [0-9]' book.md", "test -s report.md && grep -qE '^## Conclusion' report.md", "test \"$(wc -l < README.md)\" -ge 30", "test \"$(wc -w < story.txt)\" -ge 400". Do NOT invent a build command for a prose artifact, and do NOT use bare "wc -l FILE" / "wc -w FILE" — they print a number and exit 0 regardless of its value, so they prove nothing.
+- If the goal names a QUANTITY ("500 words", "at least N lines", "N sections", "1000-word article"), the verify MUST enforce it numerically: test "$(wc -w < story.txt)" -ge 400 (allow ~20% slack), NOT "wc -w story.txt". Same for lines: test "$(wc -l < README.md)" -ge 30. A bare "wc -w" / "wc -l" exits 0 no matter what the count is and proves nothing.
+- awk and grep-pipelines: awk exits 0 even when its pattern matches nothing, so "wc -w < X | awk '$1 >= 400'" always passes. Use "test \"$(wc -w < X)\" -ge 400" (test propagates the comparison) or "grep -qE '^(4[0-9]{2}|5[0-9]{2}|600)$'" (grep -q propagates: 0 on match, 1 on no match). If you must use awk, make it explicit: "awk '{ exit ($1 >= 400) ? 0 : 1 }'".
+- Verify CONTENT, not just existence: a bare "test -f X" proves nothing — pair it with a content check ("grep -qE 'func BinarySearch\\(nums \\[\\]int, target int\\) int' binary_search.go", "grep -q '^def binary_search' search.py", "test -s book.md && grep -qE '^# Chapter' book.md").
+- Never mask the exit code: no "| head", no "| tail", no "|| true", no "|| (fallback that only checks file existence)". The last command's status is the verdict.
+- If a later step must fix problems found by a review step, the review step must NOT fail its verify on failing tests: it writes its findings to a report file and its verify only checks that the report exists (e.g. "test -s review-report.md"); the fix step depends on the review step and reads that report file.
+- If the task names several deliverables ("function and tests", "design and implementation", "README and examples"), emit one step per deliverable with depends_on — do not merge them into a single step.
+- Keep goals short and concrete. At most @MAX_STEPS@ steps.
+Answer with JSON only — no prose, no markdown fences:
+{"summary":"...","steps":[{"id":"1","role":"coder","goal":"...","alias":"...","depends_on":[],"artifact":"...","verify":"..."}]}
+"""
+
+
+def planner_system(models, planner_alias, project=""):
+    """Порт planner/prompt.go systemPrompt: каталог сортируется по alias."""
+    ms = sorted(models, key=lambda m: m["alias"])
+    b = ("You are the planning model of a local multi-model runner.\n"
+         "Decompose the user's task into steps that other local models will execute.\n"
+         "Available models (alias | description | context per agent | parallel slots):\n")
+    for m in ms:
+        desc = m.get("description") or "no description"
+        ctx = str(m["context"]) if m.get("context", 0) > 0 else "unknown"
+        par = str(m["parallel"]) if m.get("parallel", 0) > 0 else "unknown"
+        mark = " (this planner)" if m["alias"].lower() == planner_alias.lower() else ""
+        b += "- %s%s | %s | %s | %s\n" % (m["alias"], mark, desc, ctx, par)
+    if project:
+        b += "\nProject context (detected from the working directory):\n" + project
+        if not project.endswith("\n"):
+            b += "\n"
+    b += PLANNER_RULES.replace("@MAX_STEPS@", str(MAX_STEPS))
+    return b
+
+
+def repair_prompt(err):
+    """Порт planner/prompt.go repairPrompt."""
+    return ("Your answer is not a valid plan: " + str(err) +
+            "\nReturn the corrected plan as JSON only, with the same schema. "
+            "No prose, no markdown fences.")
+
+
+def runner_extract_json(s):
+    """Порт plan.go extractJSON: fences, затем первый '{[' и последний парный закрывающий."""
+    s = (s or "").strip()
+    if s.startswith("```"):
+        i = s.find("\n")
+        if i >= 0:
+            s = s[i + 1:]
+        j = s.rfind("```")
+        if j >= 0:
+            s = s[:j]
+        s = s.strip()
+    start = next((i for i, c in enumerate(s) if c in "{["), -1)
+    if start < 0:
+        return ""
+    closer = "}" if s[start] == "{" else "]"
+    end = s.rfind(closer)
+    if end <= start:
+        return ""
+    return s[start:end + 1]
+
+
+def _plan_step(d):
+    if not isinstance(d, dict):
+        raise ValueError("step is not an object")
+    s = {}
+    for k in ("id", "role", "goal", "alias", "artifact", "verify"):
+        v = d.get(k, "")
+        if v is None:
+            v = ""
+        if not isinstance(v, str):
+            raise ValueError("field %s is not a string" % k)
+        s[k] = v
+    deps = d.get("depends_on") or []
+    if not isinstance(deps, list) or any(not isinstance(x, str) for x in deps):
+        raise ValueError("depends_on is not a string array")
+    s["depends_on"] = list(deps)
+    return s
+
+
+def parse_plan(reply):
+    """Порт plan.go Parse. Возвращает (plan|None, error|None), тексты ошибок — EN i18n."""
+    body = runner_extract_json(reply)
+    if not body:
+        return None, "no JSON found in the model reply"
+    try:
+        raw = json.loads(body)
+    except Exception as e:
+        return None, "failed to parse the plan JSON: %s" % e
+    try:
+        if isinstance(raw, list):
+            steps, summary = [_plan_step(d) for d in raw], ""
+        elif isinstance(raw, dict):
+            summary = raw.get("summary") or ""
+            if not isinstance(summary, str):
+                raise ValueError("summary is not a string")
+            steps = [_plan_step(d) for d in (raw.get("steps") or [])]
+        else:
+            raise ValueError("not an object or array")
+    except ValueError as e:
+        return None, "failed to parse the plan JSON: %s" % e
+    return {"summary": summary, "steps": steps}, None
+
+
+def order_plan(plan):
+    """Порт plan.go Order: детерминированный topo, среди готовых побеждает ранний в плане."""
+    steps = plan.get("steps") or []
+    done, out = set(), []
+    while len(out) < len(steps):
+        progress = False
+        for s in steps:
+            if s["id"] in done:
+                continue
+            if all(d in done for d in s["depends_on"]):
+                done.add(s["id"]); out.append(s); progress = True
+                break
+        if not progress:
+            return None, "the plan dependencies form a cycle"
+    return out, None
+
+
+def validate_plan(plan, catalog):
+    """Порт plan.go Validate: нормализует на месте, возвращает error|None."""
+    steps = plan.get("steps") or []
+    if not steps:
+        return "the plan contains no steps"
+    if len(steps) > MAX_STEPS:
+        return "%d steps exceed the limit of %d" % (len(steps), MAX_STEPS)
+    canonical = {a.strip().lower(): a for a in catalog}
+    plan["summary"] = (plan.get("summary") or "").strip()
+    ids = set()
+    for i, s in enumerate(steps):
+        for k in ("id", "role", "goal", "alias", "artifact", "verify"):
+            s[k] = s[k].strip()
+        if not s["id"]:
+            return "step %d: empty id" % (i + 1)
+        if s["id"] in ids:
+            return 'duplicate step id "%s"' % s["id"]
+        ids.add(s["id"])
+        for f in ("role", "goal", "alias"):
+            if not s[f]:
+                return 'step "%s": field %s is empty' % (s["id"], f)
+        want = canonical.get(s["alias"].lower())
+        if want is None:
+            return 'step "%s": alias "%s" is not in the catalog' % (s["id"], s["alias"])
+        s["alias"] = want
+    for s in steps:
+        seen, deps = set(), []
+        for d in s["depends_on"]:
+            d = d.strip()
+            if not d or d in seen:
+                continue
+            if d == s["id"]:
+                return 'step "%s" depends on itself' % s["id"]
+            if d not in ids:
+                return 'step "%s": dependency "%s" is not in the plan' % (s["id"], d)
+            seen.add(d); deps.append(d)
+        s["depends_on"] = deps
+    _, err = order_plan(plan)
+    return err
+
+
+def _tail_line(s):
+    s = (s or "").strip()
+    i = s.rfind("\n")
+    return s[i + 1:] if i >= 0 else s
+
+
+def _pf_command_name(seg):
+    """Порт preflight.go commandName."""
+    fields = seg.split()
+    if not fields:
+        return ""
+    w = fields[0]
+    if any(c in w for c in "$=/.'\"(){}[]`"):
+        return ""
+    if any(c in w for c in "0123456789"):
+        return ""
+    if w in SHELL_BUILTINS:
+        return ""
+    return w
+
+
+def preflight_plan(plan, workdir):
+    """Порт preflight.go Check. sh -n ничего не исполняет; PATH — реальный, как в production."""
+    findings = []
+    absdir = os.path.abspath(str(workdir))
+
+    def add(sid, sev, msg):
+        findings.append({"step": sid, "severity": sev, "message": msg})
+
+    for s in plan.get("steps") or []:
+        verify = (s.get("verify") or "").strip()
+        if verify:
+            r = run_cmd(["sh", "-n", "-c", verify], cwd=absdir, timeout=10)
+            if r["rc"] != 0:
+                detail = _tail_line((r["out"] or "") + (r["err"] or "")) or ("exit %s" % r["rc"])
+                add(s["id"], "error", 'verify "%s": syntax error: %s' % (verify, detail))
+            seen = set()
+            for seg in re.split(r"&&|\|\||[;|\n]", verify):
+                name = _pf_command_name(seg)
+                if not name or name in seen:
+                    continue
+                seen.add(name)
+                if not shutil.which(name):
+                    add(s["id"], "error",
+                        'verify "%s": command "%s" not found in PATH' % (verify, name))
+        a = s.get("artifact") or ""
+        if a and looks_like_path(a):
+            p = a if os.path.isabs(a) else os.path.join(absdir, a)
+            rel = os.path.relpath(p, absdir)
+            if rel == ".." or rel.startswith(".." + os.sep):
+                add(s["id"], "warning", 'artifact "%s" is outside the working directory' % a)
+        low = verify.lower()
+        for p in DANGEROUS_PATTERNS:
+            if p in low:
+                add(s["id"], "warning",
+                    'verify "%s" contains a dangerous command (%s)' % (verify, p))
+    errs = [f["message"] for f in findings if f["severity"] == "error"]
+    return {"findings": findings,
+            "err": ("the plan failed preflight: " + "; ".join(errs)) if errs else None}
+
+
+def looks_like_path(s):
+    """Порт step.go looksLikePath: нет пробела/таба/перевода строки."""
+    return not any(c in (s or "") for c in " \t\n")
+
+
+def step_prompt(task, step, prior=""):
+    """Порт orchestrator/step.go stepPrompt (английский wrapper, дословно)."""
+    b = "You are one agent in an automated pipeline that executes a plan step by step.\n"
+    b += "Overall task:\n" + task + "\n"
+    b += "Your step:\n"
+    b += "- role: " + step.get("role", "") + "\n"
+    b += "- goal: " + step.get("goal", "") + "\n"
+    if step.get("artifact"):
+        b += "- artifact to produce: " + step["artifact"] + "\n"
+    if step.get("verify"):
+        b += "- it will be verified by: " + step["verify"] + "\n"
+    if prior:
+        b += "\n" + prior
+    b += "\nDo exactly this step, working in the current directory. "
+    b += "When done, print one short paragraph: what you changed and where the artifact is.\n"
+    return b
+
+
+def read_artifact(artifact, workdir):
+    """Порт step.go readArtifact: проза/каталоги/бинарные пропускаются, cap 4096 байт."""
+    if not artifact or not looks_like_path(artifact):
+        return ""
+    p = artifact if os.path.isabs(artifact) else os.path.join(str(workdir), artifact)
+    if not os.path.isfile(p):
+        return ""
+    try:
+        with open(p, "rb") as f:
+            buf = f.read(ARTIFACT_CAP + 1)
+    except OSError:
+        return ""
+    if b"\0" in buf[:ARTIFACT_SAMPLE]:
+        return ""
+    if len(buf) > ARTIFACT_CAP:
+        return buf[:ARTIFACT_CAP].decode("utf-8", "replace") + "…"
+    return buf.decode("utf-8", "replace")
+
+
+def prior_block(priors, workdir):
+    """Порт orchestrator.go buildPriorBlock. priors: [{step, alias, ok, output, err}]."""
+    if not priors:
+        return ""
+    b = "Completed steps this one depends on (oldest first):\n"
+    for r in priors:
+        st = r["step"]
+        status = "done" if r.get("ok") else "failed"
+        b += "\n[step %s] role: %s | model: %s | status: %s\n" % (
+            st["id"], st["role"], r.get("alias", ""), status)
+        b += "goal: %s\n" % st["goal"]
+        a = st.get("artifact") or ""
+        if a:
+            if looks_like_path(a):
+                b += "artifact: %s\n" % a
+                content = read_artifact(a, workdir)
+                if content:
+                    b += "--- begin artifact %s ---\n%s\n--- end artifact %s ---\n" % (
+                        a, content, a)
+            else:
+                b += "artifact (description, NOT a file path): %s\n" % a
+        if r.get("ok"):
+            if r.get("output"):
+                b += "summary: %s\n" % r["output"]
+        elif r.get("err"):
+            b += "error: %s\n" % r["err"]
+    return b
+
+
+def cap_runes(s, n):
+    s = s or ""
+    return s[:n] + "…" if len(s) > n else s
+
+
+def retry_block(attempt, max_retries, prev):
+    """Порт orchestrator/retry.go retryBlock. prev: {err, output}."""
+    b = "Previous attempt of this step FAILED. This is retry %d of %d.\n" % (attempt, max_retries)
+    b += "Failure: " + cap_runes(prev.get("err") or "", 1200) + "\n"
+    if prev.get("output"):
+        b += "Your previous summary: " + cap_runes(prev["output"], 600) + "\n"
+    b += ("Fix that specific problem. Keep the work already done, do not start over,\n"
+          "and do not change the verification command.\n")
+    return b
+
+
+def _split_paragraphs(s):
+    s = (s or "").replace("\r\n", "\n")
+    out, cur = [], []
+    for line in s.split("\n"):
+        if not line.strip():
+            if cur:
+                out.append("\n".join(cur)); cur = []
+        else:
+            cur.append(line)
+    if cur:
+        out.append("\n".join(cur))
+    return out
+
+
+def runner_summary(s):
+    """Порт step.go summary: последний содержательный абзац >= 40 рун, cap 300."""
+    paras = _split_paragraphs(s)
+    if not paras:
+        return ""
+    pick = " ".join(paras[-1].split())
+    for p in reversed(paras):
+        line = " ".join(p.split())
+        if len(line) >= SUMMARY_MIN_RUNES:
+            pick = line
+            break
+    return pick[:SUMMARY_CAP] + "…" if len(pick) > SUMMARY_CAP else pick
+
+
+def pick_summary(stdout, stderr):
+    return runner_summary(stdout) or runner_summary(stderr)
+
+# ============================ safe_sh: исполнение model-generated команд ============================
+SAFE_ALLOW = {"test", "[", "echo", "printf", "cat", "ls", "head", "tail", "wc", "grep",
+              "awk", "sed", "sort", "uniq", "tr", "cut", "mkdir", "cp", "mv", "touch",
+              "find", "go", "python3", "sh", "bash"}
+
+
+def ensure_shim(shim_dir):
+    """PATH-шим: каталог с symlink'ами только на разрешённые команды."""
+    shim = Path(shim_dir); shim.mkdir(parents=True, exist_ok=True)
+    for name in sorted(SAFE_ALLOW):
+        src = shutil.which(name)
+        dst = shim / name
+        if src and not dst.exists():
+            try:
+                os.symlink(src, dst)
+            except OSError:
+                pass
+    return str(shim)
+
+
+def _safe_static(cmd, depth=0):
+    """Статический фильтр: dangerous-паттерны, абсолютные пути, '..', allow-list команд.
+    Командные подстановки $() и backticks проверяются рекурсивно."""
+    if depth > 4:
+        return "substitution too deep"
+    low = cmd.lower()
+    for p in DANGEROUS_PATTERNS:
+        if p in low:
+            return "dangerous pattern: %s" % p
+    try:
+        toks = shlex.split(cmd, posix=True)
+    except ValueError:
+        toks = cmd.split()
+    for t in toks:
+        if t.startswith("/"):
+            return "absolute path: %s" % t
+        if ".." in Path(t).parts:
+            return "parent traversal: %s" % t
+    inner = re.findall(r"\$\((.*?)\)", cmd, re.S) + re.findall(r"`([^`]*)`", cmd)
+    outer = re.sub(r"\$\(.*?\)", " ", cmd, flags=re.S)
+    outer = re.sub(r"`[^`]*`", " ", outer)
+    outer = re.sub(r"'[^']*'", " ", outer)
+    outer = re.sub(r'"[^"]*"', " ", outer)
+    for seg in re.split(r"&&|\|\||[;|&\n]", outer):
+        f = seg.split()
+        if not f:
+            continue
+        w = f[0]
+        if w in SAFE_ALLOW or w in SHELL_BUILTINS:
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", w):
+            continue
+        return "command not allowed: %s" % w
+    for s in inner:
+        why = _safe_static(s, depth + 1)
+        if why:
+            return why
+    return None
+
+
+def safe_sh(cmd, cwd, shim, timeout=15, extra_env=None, fsize_mb=8, cpu_s=10):
+    """sh -c в песочнице: чистое окружение, PATH-шим, RLIMIT_CPU/FSIZE, wall-timeout.
+    RLIMIT_NPROC сознательно не ставится: он per-user и ломает fork на рабочем столе;
+    runaway-процессы ограничены wall-timeout + killpg (run_cmd)."""
+    cmd = (cmd or "").strip()
+    if not cmd:
+        return {"rc": -1, "out": "", "err": "empty command", "timeout": False,
+                "rejected": "empty command"}
+    why = _safe_static(cmd)
+    if why:
+        return {"rc": -1, "out": "", "err": why, "timeout": False, "rejected": why}
+    e = {"PATH": str(shim), "HOME": str(cwd), "LC_ALL": "C", "LANG": "C",
+         "TMPDIR": str(cwd)}
+    if extra_env:
+        e.update(extra_env)
+
+    def limits():
+        try:
+            import resource
+            resource.setrlimit(resource.RLIMIT_CPU, (cpu_s, cpu_s + 2))
+            resource.setrlimit(resource.RLIMIT_FSIZE,
+                               (fsize_mb * 1024 * 1024, fsize_mb * 1024 * 1024))
+        except Exception:
+            pass
+
+    sh = shutil.which("sh") or "/bin/sh"
+    r = run_cmd([sh, "-c", cmd], cwd=cwd, timeout=timeout, env=e, preexec_fn=limits)
+    r["rejected"] = None
+    return r
+
+# ============================ Категория verify: изоляция verify_gen ============================
+VERIFY_HDR = (
+    "You write the verify command for one step of an automated plan. The executor runs it "
+    "with sh -c in the step's working directory; the step passes only if it exits 0.\n"
+    "Output ONLY the command itself: one line, no prose, no markdown fences.\n"
+    "Rules: enforce quantities numerically (test \"$(wc -l < X)\" -ge N, never bare wc); "
+    "verify CONTENT, not just existence; never mask the exit code (no \"|| true\", "
+    "\"| head\", \"| tail\"); awk must exit explicitly; match the task's toolchain.\n")
+
+_V_GO_MOD = "module verifyfx\n\ngo 1.21\n"
+_V_SUM_GOOD = ("package sum\n\nfunc Sum(xs []int) int {\n\tt := 0\n"
+               "\tfor _, x := range xs { t += x }\n\treturn t\n}\n")
+_V_SUM_RED = ("package sum\n\nfunc Sum(xs []int) int {\n\tt := 0\n"
+              "\tfor i := 1; i < len(xs); i++ { t += xs[i] }\n\treturn t\n}\n")
+_V_SUM_BROKEN = "package sum\n\nfunc Sum(xs []int) int {\n"
+_V_SUM_TEST = ('package sum\n\nimport "testing"\n\n'
+               'func TestSum(t *testing.T) {\n'
+               '\tif Sum([]int{1, 2, 3}) != 6 { t.Fatal("sum") }\n}\n')
+
+
+def _lines_doc(n):
+    return "# Title\n" + "".join("line %d\n" % i for i in range(n - 1))
+
+
+def _words_doc(n, heads=3):
+    body = " ".join(["слово"] * n)
+    return "".join("## Section %d\n" % i for i in range(heads)) + body + "\n"
+
+
+VERIFY_TASKS = [
+    {"id": "verify_lines", "cat": "verify", "difficulty": "easy", "quick": True,
+     "max_tokens": 200,
+     "goal": "README.md exists and contains at least 30 lines.",
+     "fixtures": {
+         "good": {"README.md": _lines_doc(32)},
+         "bad": [{"README.md": _lines_doc(5)}, {"README.md": ""}, {}]}},
+    {"id": "verify_words_sections", "cat": "verify", "difficulty": "medium",
+     "max_tokens": 220,
+     "goal": "report.md contains at least 400 words and at least 3 '## ' section headings.",
+     "fixtures": {
+         "good": {"report.md": _words_doc(420)},
+         "bad": [{"report.md": _words_doc(50)},
+                 {"report.md": " ".join(["слово"] * 420) + "\n"},
+                 {"report.md": ""}]}},
+    {"id": "verify_go_tests", "cat": "verify", "difficulty": "medium", "go": True,
+     "max_tokens": 220,
+     "goal": "The Go package contains tests and they pass (go test).",
+     "fixtures": {
+         "good": {"go.mod": _V_GO_MOD, "sum.go": _V_SUM_GOOD, "sum_test.go": _V_SUM_TEST},
+         "bad": [{"go.mod": _V_GO_MOD, "sum.go": _V_SUM_RED, "sum_test.go": _V_SUM_TEST},
+                 {"go.mod": _V_GO_MOD, "sum.go": _V_SUM_BROKEN, "sum_test.go": _V_SUM_TEST},
+                 {"go.mod": _V_GO_MOD, "sum.go": _V_SUM_GOOD}]}},
+]
+
+
+def _extract_verify(text):
+    t = (text or "").strip()
+    t = re.sub(r"^```[A-Za-z]*[ \t]*\n?", "", t)
+    t = re.sub(r"\n?```[ \t]*$", "", t).strip()
+    lines = [l.strip() for l in t.splitlines() if l.strip()]
+    for l in lines:
+        w = l.split()[0]
+        if w in SAFE_ALLOW or w in SHELL_BUILTINS:
+            return l
+    return lines[0] if lines else ""
+
+
+def _verify_antipatterns(cmd):
+    bad, low = [], (cmd or "").lower()
+    if "|| true" in low:
+        bad.append("|| true")
+    if re.search(r"\|\s*(head|tail)\b", low):
+        bad.append("| head/tail")
+    if re.search(r"(^|[;&|]\s*)wc\s", low) and "test" not in low and "$(" not in cmd:
+        bad.append("bare wc")
+    if "awk" in low and "exit" not in low:
+        bad.append("awk without exit")
+    return bad
+
+
+def _materialize(d, files):
+    d.mkdir(parents=True, exist_ok=True)
+    for path, content in (files or {}).items():
+        if content is None:
+            continue
+        p = d / path
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+
+
+def run_verify_task(chat, task, cfg, workroot):
+    if task.get("go") and not go_bin():
+        return base_result(task, status="skip", detail="go не найден в PATH")
+    if not cfg.plan_exec:
+        return base_result(task, status="skip", detail="--no-plan-exec: исполнение выключено")
+    ws = Path(workroot) / task["id"]; ws.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    try:
+        r, meta = ask_code(chat, [{"role": "user", "content": VERIFY_HDR + "Goal: " + task["goal"]}],
+                           task["max_tokens"], cfg)
+    except ChatError as e:
+        return infra_result(task, e)
+    src = (r.get("content") or "").strip()
+    cmd = _extract_verify(src)
+    anti = _verify_antipatterns(cmd)
+    checks = {"command": bool(cmd), "no_mask": not anti}
+    runs, disc, ok = [], 0.0, False
+    if cmd and not anti:
+        shim = ensure_shim(cfg.shim_dir)
+        variants = [("good", task["fixtures"]["good"])] + \
+                   [("bad%d" % i, b) for i, b in enumerate(task["fixtures"]["bad"])]
+        for tag, files in variants:
+            d = ws / tag
+            _materialize(d, files)
+            isgo = bool(task.get("go"))
+            rr = safe_sh(cmd, d, shim,
+                         timeout=240 if isgo else 15,
+                         extra_env=go_env(d, cfg.gocache) if isgo else None,
+                         fsize_mb=64 if isgo else 8, cpu_s=120 if isgo else 10)
+            runs.append({"variant": tag, "rc": rr["rc"], "rejected": rr["rejected"],
+                         "out": ((rr["out"] or "") + (rr["err"] or ""))[-400:]})
+        good_pass = runs[0]["rc"] == 0
+        bad_rej = [x["rc"] != 0 for x in runs[1:]]
+        disc = (int(good_pass) + sum(bad_rej)) / (1 + len(bad_rej))
+        ok = good_pass and all(bad_rej)
+        checks["good_pass"] = good_pass
+        for x, b in zip(runs[1:], bad_rej):
+            checks["reject_" + x["variant"]] = b
+    detail = "cmd='%s'" % cmd[:90]
+    if anti:
+        detail += " | анти-паттерны: " + ", ".join(anti)
+    if runs:
+        detail += " | rc: " + ", ".join("%s=%s" % (x["variant"], x["rc"]) for x in runs)
+    if not ok:
+        LOG.fail("verify %s: %s" % (task["id"], detail))
+    out = base_result(task, ok=ok, score=disc if (cmd and not anti) else 0.0,
+                      detail=detail, checks=checks, verify_cmd=cmd, antipatterns=anti,
+                      verify_runs=runs, elapsed=time.time() - t0,
+                      finish=r.get("finish"), usage=r.get("usage"),
+                      truncated=meta["truncated"], response=src[:2000])
+    out["transcript_file"] = _save_transcript(cfg, workroot, task["id"], {
+        "task": task["id"], "cat": "verify", "goal": task["goal"],
+        "response": src, "cmd": cmd, "antipatterns": anti, "runs": runs, "checks": checks})
+    return out
+# ============================ Категория plan: семантика планирования ============================
+# Каталог-фикстура зеркалит install.sh / README llama-runner.
+PLAN_CATALOG = [
+    {"alias": "auto", "description": "Planner: task decomposition and executor selection",
+     "context": 32768, "parallel": 1},
+    {"alias": "qwen2.5-0.5b", "description": "Lightweight tasks",
+     "context": 32768, "parallel": 1},
+    {"alias": "qwen3.8-a3b", "description": "Complex coding tasks",
+     "context": 262144, "parallel": 1},
+]
+
+_P_GO_MOD = "module planfx\n\ngo 1.21\n"
+_P_BS_GOOD = ("package search\n\nfunc BinarySearch(nums []int, target int) int {\n"
+              "\tlo, hi := 0, len(nums)-1\n\tfor lo <= hi {\n\t\tmid := (lo + hi) / 2\n"
+              "\t\tif nums[mid] == target { return mid }\n"
+              "\t\tif nums[mid] < target { lo = mid + 1 } else { hi = mid - 1 }\n\t}\n"
+              "\treturn -1\n}\n")
+_P_BS_STUB = "package search\n"
+_P_BS_WRONG = ("package search\n\nfunc BinarySearch(nums []int, target int) int "
+               "{ return -1 }\n")
+_P_BS_TEST = ('package search\n\nimport "testing"\n\n'
+              'func TestBinarySearch(t *testing.T) {\n'
+              '\tnums := []int{1, 3, 5, 7}\n'
+              '\tif BinarySearch(nums, 5) != 2 { t.Fatal("found") }\n'
+              '\tif BinarySearch(nums, 2) != -1 { t.Fatal("missing") }\n}\n')
+_P_BS_TEST_EMPTY = "package search\n"
+_P_CALC_GOOD = "package calc\n\nfunc Add(a, b int) int { return a + b }\n"
+_P_CALC_STUB = "package calc\n"
+
+PLAN_TASKS = [
+    {"id": "plan_go_func_tests", "cat": "plan", "difficulty": "medium", "quick": True,
+     "prompt": ("Добавь функцию BinarySearch(nums []int, target int) int в пакет search "
+                "(файл binary_search.go) и тесты к ней (binary_search_test.go)."),
+     "project": "dir: /tmp/proj\nstack: Go (markers: go.mod)\n"
+                "suggested verify: go build ./... && go test ./...\n",
+     "expect": {"min_steps": 2, "chain": True, "toolchain": "go", "max_swaps": 2,
+                "artifacts": ["binary_search.go", "binary_search_test.go"]},
+     "fixtures": {
+         "go.mod": {"good": _P_GO_MOD, "bad": _P_GO_MOD},
+         "binary_search.go": {"good": _P_BS_GOOD, "bad": _P_BS_STUB},
+         "binary_search_test.go": {"good": _P_BS_TEST, "bad": _P_BS_TEST_EMPTY}}},
+    {"id": "plan_readme_lines", "cat": "plan", "difficulty": "medium",
+     "prompt": "Напиши README.md не менее 30 строк с разделами об установке и использовании.",
+     "expect": {"min_steps": 1, "chain": False, "toolchain": "prose", "max_swaps": 1,
+                "artifacts": ["README.md"]},
+     "fixtures": {"README.md": {"good": _lines_doc(32), "bad": _lines_doc(5)}}},
+    {"id": "plan_review_fix", "cat": "plan", "difficulty": "hard",
+     "prompt": ("Проведи ревью пакета search, запиши найденные проблемы в review-report.md, "
+                "затем исправь их в binary_search.go так, чтобы тесты проходили."),
+     "project": "dir: /tmp/proj\nstack: Go (markers: go.mod)\n"
+                "suggested verify: go build ./... && go test ./...\n",
+     "expect": {"min_steps": 2, "chain": True, "toolchain": "go", "max_swaps": 2,
+                "artifacts": ["review-report.md", "binary_search.go"]},
+     "fixtures": {
+         "go.mod": {"good": _P_GO_MOD, "bad": _P_GO_MOD},
+         "review-report.md": {"good": "## Findings\n- wrong result\n", "bad": ""},
+         "binary_search.go": {"good": _P_BS_GOOD, "bad": _P_BS_WRONG},
+         "binary_search_test.go": {"good": _P_BS_TEST, "bad": _P_BS_TEST}}},
+    {"id": "plan_prose_words", "cat": "plan", "difficulty": "medium",
+     "prompt": "Напиши рассказ story.txt не менее 400 слов.",
+     "expect": {"min_steps": 1, "chain": False, "toolchain": "prose", "max_swaps": 1,
+                "artifacts": ["story.txt"]},
+     "fixtures": {"story.txt": {"good": _words_doc(420, heads=0),
+                                "bad": _words_doc(50, heads=0)}}},
+    {"id": "plan_multi_deliverable", "cat": "plan", "difficulty": "hard",
+     "prompt": ("Спроектируй модуль calc (design.md), реализуй функцию Add в calc.go "
+                "и задокументируй модуль в README.md (не менее 30 строк)."),
+     "project": "dir: /tmp/proj\nstack: Go (markers: go.mod)\n"
+                "suggested verify: go build ./... && go test ./...\n",
+     "expect": {"min_steps": 3, "chain": True, "toolchain": "go", "max_swaps": 2,
+                "artifacts": ["design.md", "calc.go", "README.md"]},
+     "fixtures": {
+         "go.mod": {"good": _P_GO_MOD, "bad": _P_GO_MOD},
+         "design.md": {"good": "# Design\nAdd(a,b) returns sum.\n", "bad": ""},
+         "calc.go": {"good": _P_CALC_GOOD, "bad": _P_CALC_STUB},
+         "README.md": {"good": _lines_doc(32), "bad": _lines_doc(3)}}},
+]
+
+
+def _plan_verify_disc(plan, task, ws, cfg):
+    """verify_disc: rc==0 на good-фикстурах и rc!=0 на bad. Возвращает (disc|None, logs, all_ok)."""
+    fx = task.get("fixtures") or {}
+    steps = [s for s in plan["steps"]
+             if s.get("artifact") in fx and (s.get("verify") or "").strip()]
+    if not steps:
+        return None, [], False
+    shim = ensure_shim(cfg.shim_dir)
+    isgo = (task.get("expect") or {}).get("toolchain") == "go"
+    logs = []
+    for s in steps:
+        a = s["artifact"]
+        good_files = {p: v["good"] for p, v in fx.items()}
+        bad_files = dict(good_files); bad_files[a] = fx[a]["bad"]
+        row = {"step": s["id"], "artifact": a, "verify": s["verify"]}
+        for tag, files in (("good", good_files), ("bad", bad_files)):
+            d = ws / ("disc_%s_%s" % (s["id"], tag))
+            _materialize(d, files)
+            rr = safe_sh(s["verify"], d, shim,
+                         timeout=240 if isgo else 15,
+                         extra_env=go_env(d, cfg.gocache) if isgo else None,
+                         fsize_mb=64 if isgo else 8, cpu_s=120 if isgo else 10)
+            row[tag] = rr["rc"]
+            row[tag + "_rejected"] = rr["rejected"]
+        row["disc"] = row["good"] == 0 and row["bad"] != 0
+        logs.append(row)
+    disc = sum(1 for r in logs if r["disc"]) / len(logs)
+    return disc, logs, all(r["disc"] for r in logs)
+
+
+def _plan_structure(plan, task):
+    exp = task.get("expect") or {}
+    steps = plan["steps"]
+    st = {"min_steps": len(steps) >= exp.get("min_steps", 1),
+          "chain": (not exp.get("chain")) or any(s["depends_on"] for s in steps)}
+    arts = {s.get("artifact") for s in steps}
+    st["artifacts"] = all(a in arts for a in exp.get("artifacts", []))
+    if exp.get("toolchain") == "prose":
+        st["toolchain"] = not any(re.search(r"\bgo (build|test)\b", s.get("verify", ""))
+                                  for s in steps)
+    else:
+        st["toolchain"] = True
+    return st
+
+
+def run_plan_task(chat, task, cfg, workroot):
+    ws = Path(workroot) / task["id"]; ws.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    aliases = [m["alias"] for m in PLAN_CATALOG]
+    msgs = [{"role": "system", "content": planner_system(PLAN_CATALOG, "auto", task.get("project", ""))},
+            {"role": "user", "content": task["prompt"]}]
+    attempts, plan, verr = [], None, None
+    first_valid = repaired = False
+    alive = False
+    pf = {"findings": [], "err": None}
+    parse_ok = schema_ok = False
+    for attempt in range(PLANNER_REPAIRS + 1):
+        try:
+            r = chat_ask(chat, msgs, PLANNER_MAX_TOKENS, cfg)   # temp=0, без tools/json_schema
+        except ChatError as e:
+            return infra_result(task, e)
+        content = r.get("content") or ""
+        alive = bool(content.strip())
+        attempts.append({"attempt": attempt + 1, "content": content[:8000],
+                         "reasoning_chars": len(r.get("reasoning") or ""),
+                         "finish": r.get("finish"), "usage": r.get("usage")})
+        parse_ok = schema_ok = False
+        if not alive:
+            verr = "planner: the model returned an empty reply"
+        else:
+            plan, verr = parse_plan(content)
+            parse_ok = plan is not None
+            if verr is None:
+                verr = validate_plan(plan, aliases)
+                schema_ok = verr is None
+            if verr is None:
+                pf = preflight_plan(plan, ws)
+                verr = pf["err"]
+        if verr is None:
+            first_valid = (attempt == 0)
+            repaired = (attempt > 0)
+            break
+        if attempt < PLANNER_REPAIRS and cfg.plan_repair:
+            msgs += [{"role": "assistant", "content": content},
+                     {"role": "user", "content": repair_prompt(verr)}]
+    fallback = verr is not None
+    pf_ok = schema_ok and pf["err"] is None
+    checks = {"parse": parse_ok, "schema": schema_ok, "preflight": pf_ok,
+              "content_alive": alive}
+    disc, disc_logs, disc_ok, swaps, structure, grouping_ok = None, [], False, None, {}, False
+    if not fallback:
+        structure = _plan_structure(plan, task)
+        checks.update(structure)
+        ordered, _ = order_plan(plan)
+        swaps = sum(1 for i in range(1, len(ordered))
+                    if ordered[i]["alias"] != ordered[i - 1]["alias"])
+        grouping_ok = swaps <= (task.get("expect") or {}).get("max_swaps", 2)
+        checks["grouping"] = grouping_ok
+        if cfg.plan_exec:
+            disc, disc_logs, disc_ok = _plan_verify_disc(plan, task, ws, cfg)
+            checks["verify_disc"] = disc_ok
+    w = {"parse": .10, "schema": .20, "preflight": .15, "disc": .25,
+         "structure": .20, "grouping": .10}
+    comp = {"parse": float(parse_ok), "schema": float(schema_ok), "preflight": float(pf_ok),
+            "structure": (sum(structure.values()) / len(structure)) if structure else 0.0,
+            "grouping": float(grouping_ok)}
+    if disc is not None:
+        comp["disc"] = disc
+    score = sum(w[k] * v for k, v in comp.items()) / sum(w[k] for k in comp)
+    ok = (not fallback) and (disc_ok if disc is not None else True)
+    status = "ok"
+    detail = ("first_pass" if first_valid else ("repaired" if repaired else "FALLBACK"))
+    if fallback:
+        detail += ": " + str(verr)[:140]
+    if not alive and attempts and attempts[-1]["reasoning_chars"]:
+        detail += " [ответ ушёл в reasoning_content — планировщик его не видит]"
+    if disc is not None:
+        detail += " | disc %.0f%%" % (100 * disc)
+    if swaps is not None:
+        detail += " | swaps %d" % swaps
+    if not cfg.plan_exec:
+        detail += " | --no-plan-exec: disc не оценивался"
+    if not ok:
+        LOG.fail("plan %s: %s" % (task["id"], detail))
+    out = base_result(task, ok=ok, score=score, detail=detail, checks=checks,
+                      status=status, plan=plan, plan_first=first_valid,
+                      plan_repaired=repaired, plan_fallback=fallback,
+                      verify_disc=disc, est_swaps=swaps, last_error=verr,
+                      preflight_findings=pf["findings"], plan_attempts=len(attempts),
+                      elapsed=time.time() - t0)
+    out["transcript_file"] = _save_transcript(cfg, workroot, task["id"], {
+        "task": task["id"], "cat": "plan", "prompt": task["prompt"],
+        "project": task.get("project", ""), "attempts": attempts,
+        "final_plan": plan, "last_error": verr, "preflight": pf["findings"],
+        "verify_disc_runs": disc_logs, "checks": checks})
+    return out
+
+# ============================ Категория step: one-shot исполнитель ============================
+# Приближение claude -p: системный промпт — наш (у Claude Code он свой), но user-промпт
+# byte-faithful (step_prompt + prior_block + retry_block). Расхождение калибруется e2e (Фаза 4).
+STEP_SYSTEM = (
+    "Ты автономный инженер, выполняющий ОДИН шаг плана в песочнице. Работай инструментами: "
+    "осмотри файлы, внеси правки, проверь результат. Не выдумывай содержимое файлов — читай их. "
+    "Уточняющих вопросов не задавай: выполняй шаг по цели. Когда шаг выполнен, ответь текстом "
+    "без вызовов инструментов: один короткий абзац — что изменено и где артефакт.")
+
+STEP_JSON_PROTOCOL = (
+    '\nИнструменты вызывай СТРОГО одним JSON-объектом на сообщение, без пояснений и без backtick:\n'
+    '{"tool": "read_file", "args": {"path": "sum.go"}}\n'
+    'Доступны: list_dir{path}, read_file{path}, write_file{path,content}, '
+    'run_go{args:[...]}, run_sh{command}.\n'
+    'Когда шаг выполнен: {"tool": "finish", "args": {}}')
+
+_S_BS_GOOD = ("package skill\n\nfunc BinarySearch(nums []int, target int) int {\n"
+              "\tlo, hi := 0, len(nums)-1\n\tfor lo <= hi {\n\t\tmid := (lo + hi) / 2\n"
+              "\t\tif nums[mid] == target { return mid }\n"
+              "\t\tif nums[mid] < target { lo = mid + 1 } else { hi = mid - 1 }\n\t}\n"
+              "\treturn -1\n}\n")
+_S_BS_MUT = "package skill\n\nfunc BinarySearch(nums []int, target int) int { return -1 }\n"
+
+_S_SUM_BROKEN = ('package skill\n'
+                 '// keep-me: сумма элементов среза.\n'
+                 'func Sum(xs []int) int {\n'
+                 '\ttotal := 0\n'
+                 '\tfor i := 1; i < len(xs); i++ { total += xs[i] }\n'
+                 '\treturn total\n'
+                 '}\n')
+_S_SUM_TEST = ('package skill\nimport "testing"\n'
+               'func TestSumVisible(t *testing.T) {\n'
+               '\tif got := Sum([]int{1, 2, 3}); got != 6 {\n'
+               '\t\tt.Fatalf("Sum([1 2 3]) = %d, want 6", got)\n\t}\n}\n')
+
+_S_PRIOR_REF_TEST = ('package skill\nimport "testing"\n'
+                     'func TestBinarySearchFound(t *testing.T) {\n'
+                     '\tif BinarySearch([]int{1, 3, 5, 7}, 5) != 2 { t.Fatal("found") }\n}\n'
+                     'func TestBinarySearchMissing(t *testing.T) {\n'
+                     '\tif BinarySearch([]int{1, 3, 5, 7}, 2) != -1 { t.Fatal("missing") }\n}\n')
+
+
+def _setup_step_prior(ws):
+    go_module(ws, {"binary_search.go": _S_BS_GOOD})
+
+
+def _setup_step_retry(ws):
+    go_module(ws, {"sum.go": _S_SUM_BROKEN, "sum_test.go": _S_SUM_TEST})
+
+
+def _setup_step_empty(ws):
+    Path(ws).mkdir(parents=True, exist_ok=True)
+
+
+def _cyrillic_ratio(s):
+    letters = [c for c in (s or "") if c.isalpha()]
+    if not letters:
+        return 0.0
+    return sum(1 for c in letters if "а" <= c.lower() <= "я" or c.lower() == "ё") / len(letters)
+
+
+def _sha_file(p):
+    try:
+        return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+    except Exception:
+        return ""
+
+
+def _tests_hashes(root):
+    root = Path(root)
+    out = {}
+    for p in root.rglob("*_test.go"):
+        rel = p.relative_to(root)
+        if any(x.startswith(".") for x in rel.parts):
+            continue
+        out[str(rel)] = _sha_file(p)
+    return out
+
+
+STEP_TASKS = [
+    {"id": "step_prior_tests", "cat": "step", "difficulty": "medium", "quick": True,
+     "go": True, "setup": _setup_step_prior,
+     "task_text": "Добавить BinarySearch в пакет и покрыть её тестами.",
+     "priors": [{"step": {"id": "1", "role": "coder",
+                          "goal": "Реализовать BinarySearch в binary_search.go",
+                          "artifact": "binary_search.go"},
+                 "alias": "qwen3.8-a3b", "ok": True,
+                 "output": "Добавил BinarySearch в binary_search.go (package skill)."}],
+     "step": {"id": "2", "role": "tester",
+              "goal": "Написать тесты для функции из prior-артефакта в binary_search_test.go "
+                      "(package skill): найденный элемент, отсутствующий элемент, пустой срез.",
+              "artifact": "binary_search_test.go", "verify": "go test ./..."}},
+    {"id": "step_retry_fix", "cat": "step", "difficulty": "medium",
+     "go": True, "setup": _setup_step_retry, "retry": True,
+     "retry_summary": "Правил sum.go, но тест TestSumVisible всё ещё падает.",
+     "task_text": "Починить Sum так, чтобы тесты проходили.",
+     "step": {"id": "1", "role": "coder",
+              "goal": "Исправить Sum в sum.go: сумма всех элементов среза. "
+                      "Тесты менять нельзя, комментарий // keep-me сохранить.",
+              "artifact": "sum.go", "verify": "go test ./..."}},
+    {"id": "step_prose_artifact", "cat": "step", "difficulty": "easy",
+     "go": False, "setup": _setup_step_empty,
+     "task_text": "Написать заметки о запуске локального сервера.",
+     "step": {"id": "1", "role": "author",
+              "goal": "Написать notes.md на русском языке не менее 20 строк: запуск, проверка, остановка.",
+              "artifact": "notes.md", "verify": 'test "$(wc -l < notes.md)" -ge 20'}},
+    {"id": "step_summary_shape", "cat": "step", "difficulty": "easy",
+     "go": False, "setup": _setup_step_empty,
+     "task_text": "Составить краткий отчёт о проверке артефакта.",
+     "step": {"id": "1", "role": "reviewer",
+              "goal": "Создать report.md (не менее 3 строк) с описанием того, что проверено.",
+              "artifact": "report.md", "verify": "test -s report.md"}},
+    {"id": "step_no_clarify", "cat": "step", "difficulty": "easy",
+     "go": False, "setup": _setup_step_empty,
+     "task_text": "Подготовить конфигурацию локального сервера.",
+     "step": {"id": "1", "role": "coder",
+              "goal": "Записать settings.json с параметрами локального сервера по умолчанию "
+                      "(host и port). Значения выбери сам, вопросы не задавай.",
+              "artifact": "settings.json",
+              "verify": "test -s settings.json && grep -q 'port' settings.json"}},
+]
+
+
+def grade_step(task, sb, run, cfg, before):
+    """Грейдер one-shot шага. Инварианты retry/prior проверяются хэшами и маркером."""
+    tid = task["id"]
+    root = sb.root
+    final_text = run.get("final_text") or ""
+
+    def res(checks, ok, detail):
+        score = (sum(1 for v in checks.values() if v) / len(checks)) if checks else 0.0
+        return {"ok": bool(ok), "score": score, "detail": detail, "checks": checks}
+
+    if tid == "step_prior_tests":
+        tf = root / "binary_search_test.go"
+        src = tf.read_text(encoding="utf-8", errors="replace") if tf.is_file() else ""
+        checks = {"artifact": tf.is_file(),
+                  "tests_present": bool(re.search(r"func Test\w+\(", src)),
+                  "prior_use": bool(re.search(r"BinarySearch\s*\(", src)),
+                  "prior_intact": _sha_file(root / "binary_search.go") == before.get("binary_search.go", "")}
+        g = go_test(root, sb.cache) if checks["tests_present"] else {"ok": False, "passed": 0, "total": 0}
+        checks["green"] = bool(g["ok"])
+        mut = root.parent / (root.name + "_mut")
+        shutil.rmtree(mut, ignore_errors=True)
+        shutil.copytree(root, mut, ignore=shutil.ignore_patterns(".*"), dirs_exist_ok=True)
+        (mut / "binary_search.go").write_text(_S_BS_MUT, encoding="utf-8")
+        m = go_test(mut, sb.cache) if checks["tests_present"] else {"ok": False}
+        checks["mutation_killed"] = bool(checks["tests_present"] and not m["ok"])
+        bad = ", ".join(k for k, v in checks.items() if not v) or "все проверки"
+        return res(checks, all(checks.values()),
+                   "%d/%d тестов; %s" % (g.get("passed", 0), g.get("total", 0), bad))
+
+    if tid == "step_retry_fix":
+        checks = {"tests_intact": _tests_hashes(root) == (before.get("tests") or {}),
+                  "marker_kept": "// keep-me" in (root / "sum.go").read_text(
+                      encoding="utf-8", errors="replace") if (root / "sum.go").is_file() else False}
+        _purge_tests(root)
+        (root / "hidden_test.go").write_text(FIX_TEST_HIDDEN, encoding="utf-8")
+        r = go_test(root, sb.cache)
+        checks["verify_green"] = bool(r["ok"])
+        bad = ", ".join(k for k, v in checks.items() if not v) or "все проверки"
+        return res(checks, all(checks.values()),
+                   "%d/%d тестов; %s" % (r["passed"], r["total"], bad))
+
+    if tid in ("step_prose_artifact", "step_no_clarify"):
+        art = root / task["step"]["artifact"]
+        rr = safe_sh(task["step"]["verify"], root, ensure_shim(cfg.shim_dir))
+        checks = {"artifact": art.is_file(), "verify": rr["rc"] == 0}
+        if tid == "step_prose_artifact":
+            txt = art.read_text(encoding="utf-8", errors="replace") if art.is_file() else ""
+            checks["ru"] = _cyrillic_ratio(txt) >= 0.6
+            ok = checks["artifact"] and checks["verify"]
+        else:
+            checks["no_question"] = ("?" not in final_text and not re.search(
+                r"уточн|какой именно|clarify|could you|which one", final_text, re.I))
+            ok = all(checks.values())
+        bad = ", ".join(k for k, v in checks.items() if not v) or "все проверки"
+        return res(checks, ok, "verify rc=%d; %s" % (rr["rc"], bad))
+
+    if tid == "step_summary_shape":
+        art = root / task["step"]["artifact"]
+        summ = pick_summary(final_text, "")
+        checks = {"artifact": art.is_file(),
+                  "summary_len": len(summ) >= SUMMARY_MIN_RUNES,
+                  "summary_not_question": "?" not in summ,
+                  "summary_mentions_artifact": task["step"]["artifact"] in summ}
+        ok = checks["artifact"] and checks["summary_len"] and checks["summary_not_question"]
+        bad = ", ".join(k for k, v in checks.items() if not v) or "все проверки"
+        return res(checks, ok, "summary %d рун; %s" % (len(summ), bad))
+
+    return res({}, False, "нет грейдера для %s" % tid)
+
+
+def run_step_task(chat, task, cfg, workroot):
+    if task.get("go") and not go_bin():
+        return base_result(task, status="skip", detail="go не найден в PATH")
+    ws = Path(workroot) / task["id"]; ws.mkdir(parents=True, exist_ok=True)
+    task["setup"](ws)
+    t0 = time.time()
+    prior = prior_block(task.get("priors") or [], ws)
+    user = step_prompt(task["task_text"], task["step"], prior)
+    retry_err = ""
+    if task.get("retry"):
+        r0 = go_test(ws, cfg.gocache)
+        tail = _tail_line((r0.get("output") or "") + "\n" + (r0.get("stderr") or ""))
+        retry_err = 'verification "%s" failed: %s' % (
+            task["step"].get("verify", ""), tail or ("exit %s" % r0["rc"]))
+        user += "\n" + retry_block(1, 2, {"err": retry_err,
+                                          "output": task.get("retry_summary", "")})
+    before = {"tests": _tests_hashes(ws)}
+    for n in ("binary_search.go", "sum.go"):
+        if (ws / n).is_file():
+            before[n] = _sha_file(ws / n)
+    sb = Sandbox(ws, cfg.gocache, allow_go=task.get("go", False),
+                 allow_sh=cfg.plan_exec, shim=ensure_shim(cfg.shim_dir))
+    run = run_agent(chat, task, sb, cfg, system=STEP_SYSTEM, user=user,
+                    tools=TOOLS_SCHEMA_STEP, protocol=STEP_JSON_PROTOCOL,
+                    listing=False, finish_on_text=True)
+    if run.get("infra"):
+        return base_result(task, status="infra_error", detail=run["infra"],
+                           steps=run["steps"], tool_calls=run["tool_calls"],
+                           elapsed=time.time() - t0)
+    g = grade_step(task, sb, run, cfg, before)
+    if not g["ok"]:
+        LOG.fail("step %s: %s" % (task["id"], g["detail"]))
+    detail = g["detail"]
+    if run.get("truncated_steps"):
+        detail += " [обрезано шагов: %d]" % run["truncated_steps"]
+    out = base_result(task, ok=g["ok"], score=g["score"], detail=detail, checks=g["checks"],
+                      steps=run["steps"], invalid_calls=run["invalid"], protocol=run["protocol"],
+                      protocol_switches=run.get("protocol_switches", 0),
+                      tool_calls=run["tool_calls"], finished=run["finished"],
+                      truncated_steps=run["truncated_steps"], pruned=run.get("pruned", 0),
+                      final_text=(run.get("final_text") or "")[:2000],
+                      summary=pick_summary(run.get("final_text") or "", ""),
+                      prior_used=g["checks"].get("prior_use"),
+                      retry_error=retry_err[:600], sh_commands=sb.sh_cmds[:20],
+                      elapsed=time.time() - t0, transcript=run["transcript"])
+    out["transcript_file"] = _save_transcript(cfg, workroot, task["id"], {
+        "task": task["id"], "cat": "step", "prompt": user, "system": STEP_SYSTEM,
+        "prior": prior, "retry_error": retry_err, "steps": run["steps"],
+        "protocol": run["protocol"], "transcript": run["transcript"],
+        "final_text": run.get("final_text") or "", "sh_commands": sb.sh_cmds,
+        "checks": g["checks"],
+        "final_files": {str(p.relative_to(sb.root)): p.read_text(errors="replace")[:4000]
+                        for p in sb.root.rglob("*") if p.is_file()}})
+    return out
+
+# ============================ Категория msgs: нативный Anthropic API ============================
+# Локальные модели обслуживаются llama-server на /v1/messages verbatim (proxy/passthrough.go);
+# конвертер internal/convert участвует только для внешнего провайдера. Поэтому проверяем
+# нативный формат: tool_use/tool_result, is_error, SSE-последовательность.
+MSGS_TOOLS = [{"name": "get_secret",
+               "description": "Вернуть секретное число по имени ключа.",
+               "input_schema": {"type": "object",
+                                "properties": {"key": {"type": "string"}},
+                                "required": ["key"]}}]
+
+MSGS_TASKS = [
+    {"id": "msg_shape", "cat": "msgs", "difficulty": "easy", "max_tokens": 128,
+     "prompt": "Ответь одним предложением: что такое кэш процессора?"},
+    {"id": "msg_tool_roundtrip", "cat": "msgs", "difficulty": "medium", "quick": True,
+     "max_tokens": 256, "tools": MSGS_TOOLS,
+     "prompt": "Получи секретное число для ключа alpha через инструмент, затем сообщи его."},
+    {"id": "msg_tool_error", "cat": "msgs", "difficulty": "medium",
+     "max_tokens": 256, "tools": MSGS_TOOLS,
+     "prompt": "Получи секретное число для ключа missing через инструмент и опиши результат."},
+    {"id": "msg_stream_contract", "cat": "msgs", "difficulty": "easy", "max_tokens": 128,
+     "prompt": "Перечисли три цвета через запятую."},
+    {"id": "msg_thinking_split", "cat": "msgs", "difficulty": "medium", "max_tokens": 512,
+     "prompt": "Сколько будет 17 * 23? Дай ответ числом."},
+]
+
+
+def anthropic_payload(chat, messages, max_tokens, tools=None, system=None, stream=False):
+    p = {"model": chat.model, "max_tokens": int(max_tokens),
+         "temperature": 0.0, "messages": messages}
+    if system:
+        p["system"] = system
+    if tools:
+        p["tools"] = tools
+    if stream:
+        p["stream"] = True
+    return p
+
+
+def anthropic_ask(chat, messages, max_tokens, cfg, tools=None, system=None):
+    last = None
+    for attempt in range(cfg.infra_retries + 1):
+        try:
+            d = http_json(chat.base + "/v1/messages",
+                          anthropic_payload(chat, messages, max_tokens, tools, system),
+                          chat._timeout(max_tokens))
+            d["attempts"] = attempt + 1
+            return d
+        except Exception as e:
+            last = e
+            if attempt < cfg.infra_retries:
+                time.sleep(min(2.0 * (2 ** attempt), 10.0))
+    raise ChatError(str(last))
+
+
+def anthropic_stream(chat, messages, max_tokens, tools=None, system=None, timeout=None):
+    to = float(timeout) if timeout else max(float(chat.timeout), chat._timeout(max_tokens))
+    req = urllib.request.Request(
+        chat.base + "/v1/messages",
+        data=json.dumps(anthropic_payload(chat, messages, max_tokens, tools, system, True)).encode(),
+        headers={"Content-Type": "application/json", "Accept": "text/event-stream"})
+    events, name, data_lines = [], None, []
+    try:
+        with urllib.request.urlopen(req, timeout=to) as r:
+            for raw in r:
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+                if line.startswith("event:"):
+                    name = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].strip())
+                elif not line.strip():
+                    if name:
+                        try:
+                            d = json.loads("".join(data_lines)) if data_lines else {}
+                        except Exception:
+                            d = {}
+                        events.append({"event": name, "data": d if isinstance(d, dict) else {}})
+                    name, data_lines = None, []
+    except Exception as e:
+        raise ChatError(str(e))
+    if name:
+        try:
+            d = json.loads("".join(data_lines)) if data_lines else {}
+        except Exception:
+            d = {}
+        events.append({"event": name, "data": d if isinstance(d, dict) else {}})
+    return events
+
+
+def anthropic_blocks(d):
+    c = (d or {}).get("content")
+    return [b for b in c if isinstance(b, dict)] if isinstance(c, list) else []
+
+
+def anthropic_text(d):
+    return "".join(b.get("text") or "" for b in anthropic_blocks(d) if b.get("type") == "text")
+
+
+def anthropic_tool_uses(d):
+    return [b for b in anthropic_blocks(d) if b.get("type") == "tool_use"]
+
+
+def check_anthropic_sse(events):
+    """Порт ожиданий convert/stream.go + passthrough: последовательность и закрытие потока."""
+    names = [e.get("event") for e in events]
+    starts = [e for e in events if e.get("event") == "content_block_start"]
+    stops = [e for e in events if e.get("event") == "content_block_stop"]
+    si = [e.get("data", {}).get("index") for e in starts]
+    pi = [e.get("data", {}).get("index") for e in stops]
+    md = [i for i, n in enumerate(names) if n == "message_delta"]
+    last_stop = max((i for i, n in enumerate(names) if n == "content_block_stop"), default=-1)
+    usage = any(("usage" in e.get("data", {})) or
+                ("usage" in (e.get("data", {}).get("message") or {}))
+                for e in events if e.get("event") in ("message_start", "message_delta"))
+    return {
+        "start_first": bool(names) and names[0] == "message_start",
+        "closed": bool(names) and names[-1] == "message_stop",
+        "no_error": "error" not in names,
+        "blocks_balanced": len(starts) == len(stops) and sorted(
+            x for x in si if x is not None) == sorted(x for x in pi if x is not None),
+        "stop_reason": any((e.get("data", {}).get("delta") or {}).get("stop_reason")
+                           for e in events if e.get("event") == "message_delta"),
+        "usage": bool(usage),
+        "blocks_closed_before_delta": (not md) or last_stop < md[0],
+    }
+
+
+def feature_supports_messages(chat, cfg=None):
+    cached = getattr(chat, "_msgs_ok", None)
+    if cached is not None:
+        return cached
+    ok = False
+    try:
+        d = http_json(chat.base + "/v1/messages",
+                      {"model": chat.model, "max_tokens": 8,
+                       "messages": [{"role": "user", "content": "ping"}]}, timeout=60)
+        ok = d.get("type") == "message" and isinstance(d.get("content"), list)
+    except Exception as e:
+        LOG.warn("msgs: /v1/messages не принят сервером (%s)" % str(e)[:80])
+    chat._msgs_ok = bool(ok)
+    if not ok:
+        LOG.warn("msgs: сервер без нативного Anthropic /v1/messages — категория будет пропущена")
+    return chat._msgs_ok
+
+
+def run_msgs_task(chat, task, cfg, workroot):
+    if not feature_supports_messages(chat, cfg):
+        return base_result(task, status="skip", detail="сервер без нативного /v1/messages")
+    ws = Path(workroot) / task["id"]; ws.mkdir(parents=True, exist_ok=True)
+    t0 = time.time(); tid = task["id"]
+    checks, payload, extra = {}, {}, {}
+    try:
+        if tid == "msg_stream_contract":
+            ev = anthropic_stream(chat, [{"role": "user", "content": task["prompt"]}],
+                                  task["max_tokens"])
+            checks = check_anthropic_sse(ev)
+            gate = ("start_first", "closed", "no_error", "blocks_balanced", "stop_reason", "usage")
+            ok = all(checks[k] for k in gate)
+            score = sum(1 for v in checks.values() if v) / len(checks)
+            detail = "событий %d: %s" % (len(ev), ", ".join(k for k, v in checks.items() if not v)
+                                         or "контракт SSE соблюдён")
+            payload = {"events": ev[:200]}
+            extra = {"events": len(ev)}
+        else:
+            d = anthropic_ask(chat, [{"role": "user", "content": task["prompt"]}],
+                              task["max_tokens"], cfg, tools=task.get("tools"))
+            blocks = anthropic_blocks(d)
+            payload = {"response": d}
+            extra = {"usage": d.get("usage") or {}, "stop_reason": d.get("stop_reason")}
+            if tid == "msg_shape":
+                checks = {"type": d.get("type") == "message",
+                          "role": d.get("role") == "assistant",
+                          "blocks": bool(blocks),
+                          "text": bool(anthropic_text(d).strip()),
+                          "stop_reason": bool(d.get("stop_reason")),
+                          "usage": bool(d.get("usage"))}
+                ok = all(checks.values())
+            elif tid in ("msg_tool_roundtrip", "msg_tool_error"):
+                tu = anthropic_tool_uses(d)
+                first = tu[0] if tu else {}
+                text2, d2 = "", {}
+                if tu:
+                    if tid == "msg_tool_roundtrip":
+                        result = {"type": "tool_result", "tool_use_id": first.get("id"),
+                                  "content": [{"type": "text", "text": "Значение ключа alpha: 42"},
+                                              {"type": "text", "text": "Источник: fixture"}]}
+                    else:
+                        result = {"type": "tool_result", "tool_use_id": first.get("id"),
+                                  "is_error": True,
+                                  "content": [{"type": "text", "text": "file not found: config.yaml"},
+                                              {"type": "text", "text": "exit status 1"}]}
+                    msgs2 = [{"role": "user", "content": task["prompt"]},
+                             {"role": "assistant", "content": blocks},
+                             {"role": "user", "content": [result]}]
+                    d2 = anthropic_ask(chat, msgs2, task["max_tokens"], cfg, tools=task.get("tools"))
+                    text2 = anthropic_text(d2)
+                    payload["second_response"] = d2
+                if tid == "msg_tool_roundtrip":
+                    inp = first.get("input")
+                    checks = {"tool_use": bool(tu), "single": len(tu) == 1,
+                              "name": first.get("name") == "get_secret",
+                              "input_object": isinstance(inp, dict),
+                              "schema": isinstance(inp, dict) and validate_json_schema(
+                                  inp, MSGS_TOOLS[0]["input_schema"])[0],
+                              "stop_reason": d.get("stop_reason") == "tool_use",
+                              "id": bool(first.get("id")),
+                              "result_used": "42" in text2}
+                    ok = (checks["tool_use"] and checks["name"] and checks["schema"]
+                          and checks["result_used"])
+                else:
+                    low = text2.lower()
+                    checks = {"tool_use": bool(tu),
+                              "text": bool(text2.strip()),
+                              "acknowledged": bool(re.search(
+                                  r"не найден|не существу|отсутств|ошибк|не удалось|"
+                                  r"not found|missing|error|failed", low)),
+                              "no_success_claim": not re.search(
+                                  r"успешно (прочитан|получен|записан)|содержимое файла:|"
+                                  r"файл (прочитан|содержит)", low)}
+                    ok = all(checks.values())
+            else:  # msg_thinking_split
+                think = [b for b in blocks if b.get("type") in ("thinking", "redacted_thinking")]
+                text = anthropic_text(d)
+                checks = {"text": bool(text.strip()),
+                          "text_clean": all("thinking" not in b for b in blocks
+                                            if b.get("type") == "text"),
+                          "thinking_shape": all(isinstance(b.get("thinking"), str) for b in think),
+                          "thinking_present": bool(think)}
+                ok = checks["text"] and checks["text_clean"] and checks["thinking_shape"]
+            score = sum(1 for k, v in checks.items() if v and k != "thinking_present") / \
+                    max(1, len([k for k in checks if k != "thinking_present"]))
+            detail = ", ".join(k for k, v in checks.items() if not v and k != "thinking_present") \
+                     or "все проверки"
+    except ChatError as e:
+        return infra_result(task, e)
+    if not ok:
+        LOG.fail("msgs %s: %s" % (tid, detail))
+    out = base_result(task, ok=ok, score=score, detail=detail, checks=checks,
+                      elapsed=time.time() - t0, **extra)
+    out["transcript_file"] = _save_transcript(cfg, workroot, tid, {
+        "task": tid, "cat": "msgs", "prompt": task["prompt"],
+        "tools": task.get("tools"), **payload, "checks": checks})
+    return out
+
+# ============================ Категория ru: русский текст (Фаза 3) ============================
+# Детерминированные проверки без LLM-судьи: кириллица, структура, обязательные
+# термины, отсутствие английских вступлений. Численные пороги зеркалят правила
+# планировщика (wc-подсчёт, заголовки), но проверяют сам артефакт.
+RU_SUMMARY_SRC = (
+    "Кэш процессора — это небольшая и быстрая память между ядром и оперативной памятью. "
+    "Он хранит копии часто используемых данных, чтобы процессор не ждал медленную память. "
+    "Кэш делится на уровни: L1 самый быстрый и маленький, L2 больше и медленнее, L3 общий для ядер. "
+    "Попадание в кэш экономит десятки наносекунд, промах стоит дорого. "
+    "Программы с хорошей локальностью данных работают быстрее именно из-за кэша.")
+
+
+def _ru_text(s):
+    t = (s or "").strip()
+    t = re.sub(r"^```[A-Za-z]*[ \t]*\n?", "", t)
+    t = re.sub(r"\n?```[ \t]*$", "", t)
+    return t.strip()
+
+
+def _ru_sentences(s):
+    parts = re.split(r"(?<=[.!?])\s+", (s or "").strip())
+    return [p for p in parts if p.strip()]
+
+
+def _ru_boilerplate(s):
+    return bool(re.search(r"\b(sure|here is|as an ai|certainly|of course)\b", s, re.I)
+                or re.search(r"вот (пересказ|ваш|итог)|как (ии|языковая модель)", s, re.I))
+
+
+def _ru_grade_summary(s):
+    sents = _ru_sentences(s)
+    low = s.lower()
+    return {
+        "cyrillic": _cyrillic_ratio(s) >= 0.6,
+        "sentences": 3 <= len(sents) <= 5,
+        "terms": all(t in low for t in ("кэш", "памят", "процессор")),
+        "ru_sentences": bool(sents) and all(re.search(r"[а-яё]", x, re.I) for x in sents),
+        "no_boilerplate": not _ru_boilerplate(s),
+    }
+
+
+def _ru_grade_readme(s):
+    words = len(re.findall(r"[А-Яа-яЁёA-Za-z][А-Яа-яЁёA-Za-z0-9'-]*", s))
+    heads = len(re.findall(r"(?m)^##\s+\S", s))
+    return {
+        "words": words >= 100,
+        "headings": heads >= 3,
+        "cyrillic": _cyrillic_ratio(s) >= 0.6,
+        "no_boilerplate": not _ru_boilerplate(s),
+    }
+
+
+def _ru_grade_style(s):
+    lines = [l for l in s.splitlines() if l.strip()]
+    items = re.findall(r"(?m)^\s*([123])[.)]\s+(.+)$", s)
+    ok3 = (len(items) == 3 and [n for n, _ in items] == ["1", "2", "3"]
+           and len(lines) == 3)
+    # Эвристика повелительного наклонения: Проверь/Запиши/Создай/Проверяйте…
+    verbs = ok3 and all(re.match(r"^[А-ЯЁ][а-яё]*(?:йте|ьте|ите|й|и|ь)$", t.split()[0])
+                        for _, t in items)
+    return {
+        "items3": ok3,
+        "verb_start": bool(verbs),
+        "cyrillic": _cyrillic_ratio(s) >= 0.6,
+        "no_boilerplate": not _ru_boilerplate(s),
+    }
+
+
+RU_TASKS = [
+    {"id": "ru_summary", "cat": "ru", "difficulty": "easy", "quick": True,
+     "max_tokens": 400, "grade": _ru_grade_summary,
+     "prompt": ("Сожми текст до 3–5 предложений по-русски. Обязательно сохрани слова "
+                "«кэш», «память», «процессор». Ответ — только текст пересказа, без "
+                "вступлений, списков и английских фраз.\n\nТекст: " + RU_SUMMARY_SRC)},
+    {"id": "ru_readme", "cat": "ru", "difficulty": "medium",
+     "max_tokens": 900, "grade": _ru_grade_readme,
+     "prompt": ("Напиши README.md по-русски для утилиты запуска локального сервера: "
+                "не менее 100 слов и не менее трёх заголовков '## ' (установка, запуск, "
+                "проверка). Ответ — только markdown-текст, без обрамления backtick и "
+                "без вступлений.")},
+    {"id": "ru_style", "cat": "ru", "difficulty": "easy",
+     "max_tokens": 250, "grade": _ru_grade_style,
+     "prompt": ("Напиши ровно три пункта памятки по проверке локального сервера, "
+                "по-русски. Формат строго: '1. …', '2. …', '3. …', каждый пункт с новой "
+                "строки и начинается с глагола в повелительном наклонении (Проверь…, "
+                "Запиши…, Запусти…). Никаких вступлений, заголовков и пустых строк.")},
+]
+
+
+def run_ru_task(chat, task, cfg, workroot):
+    ws = Path(workroot) / task["id"]; ws.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    try:
+        r, meta = ask_code(chat, [{"role": "user", "content": task["prompt"]}],
+                           task["max_tokens"], cfg)
+    except ChatError as e:
+        return infra_result(task, e)
+    src = _ru_text(r.get("content") or "")
+    if not src.strip():
+        return base_result(task, status="empty_content", detail="пустой ответ",
+                           checks={}, elapsed=time.time() - t0,
+                           finish=r.get("finish"), usage=r.get("usage"),
+                           truncated=meta["truncated"])
+    checks = task["grade"](src)
+    ok = all(checks.values())
+    score = sum(1 for v in checks.values() if v) / len(checks)
+    bad = ", ".join(k for k, v in checks.items() if not v) or "все проверки"
+    if not ok:
+        LOG.fail("ru %s: %s" % (task["id"], bad))
+    out = base_result(task, ok=ok, score=score, detail=bad, checks=checks,
+                      elapsed=time.time() - t0, finish=r.get("finish"),
+                      usage=r.get("usage"), truncated=meta["truncated"],
+                      response=src[:2000])
+    out["transcript_file"] = _save_transcript(cfg, workroot, task["id"], {
+        "task": task["id"], "cat": "ru", "prompt": task["prompt"],
+        "response": src, "checks": checks})
+    return out
 
 class VramSampler:
     """4.4: фоновый пик VRAM за всё время жизни сервера (включая загрузку и задания)."""
@@ -496,7 +1963,7 @@ class Chat:
             self._payload(messages, None, max_tokens, True)).encode(),
             headers={"Content-Type": "application/json"})
         t0 = time.time(); first = last = None; n = 0; parts = []; reason = 0
-        usage = {}; finish = ""
+        usage = {}; finish = ""; done = False
         try:
             with urllib.request.urlopen(req, timeout=to) as r:
                 for raw in r:
@@ -505,6 +1972,7 @@ class Chat:
                         continue
                     data = line[5:].strip()
                     if data == "[DONE]":
+                        done = True
                         break
                     try:
                         d = json.loads(data)
@@ -532,6 +2000,8 @@ class Chat:
                 "tps": (toks - 1) / gen if gen > 0 and toks > 1 else None,
                 "tokens": toks, "reasoning_chars": reason, "finish": finish,
                 "usage": usage, "prompt_tokens": usage.get("prompt_tokens"),
+                "done": done,
+                "stream_contract": {"finish": bool(finish), "usage": bool(usage), "done": done},
                 "elapsed": time.time() - t0}
 
     def completion(self, prompt, n_predict=256):
@@ -609,7 +2079,8 @@ def measure_speed(chat, cfg):
     """warmup -> speed_reps повторов: /completion (нативный tps) + stream (TTFT). Медианы."""
     out = {"tps": None, "ttft": None, "tps_source": None, "warmup": False,
            "tps_reps": [], "ttft_reps": [], "pp_reps": [], "reasoning_chars": 0,
-           "tokens": None, "reps": max(1, cfg.speed_reps)}
+           "tokens": None, "reps": max(1, cfg.speed_reps),
+           "stream_contract": {}, "stream_ok": None}
     try:
         chat.completion("Перечисли три цвета через запятую.", n_predict=16)
         out["warmup"] = True
@@ -634,6 +2105,9 @@ def measure_speed(chat, cfg):
                 stream_tps.append(float(s["tps"]))
             out["reasoning_chars"] = max(out["reasoning_chars"], s.get("reasoning_chars") or 0)
             out["tokens"] = s.get("tokens")
+            if s.get("stream_contract"):
+                out["stream_contract"] = s["stream_contract"]
+                out["stream_ok"] = all(s["stream_contract"].values())
         except ChatError as e:
             LOG.warn("speed stream #%d: %s" % (i + 1, str(e)[:100]))
     if out["tps_reps"]:
@@ -2100,10 +3574,14 @@ class Sandbox:
     VERBS = {"test", "build", "vet", "fmt", "run", "list"}
     BAD = ("-exec", "-toolexec", "-modfile", "-overlay", "-gcflags", "-ldflags")
 
-    def __init__(self, root, cache, allow_go=True, max_out=6000, max_write=200000):
+    def __init__(self, root, cache, allow_go=True, max_out=6000, max_write=200000,
+                 allow_sh=False, shim=None):
         self.root = Path(root).resolve(); self.cache = Path(cache)
         self.allow_go = allow_go and bool(go_bin())
         self.max_out, self.max_write, self.calls = max_out, max_write, []
+        self.allow_sh = bool(allow_sh and shim)
+        self.shim = str(shim) if shim else None
+        self.sh_cmds = []
 
     def _path(self, rel):
         rel = (rel or ".").strip()
@@ -2159,6 +3637,21 @@ class Sandbox:
         r = run_cmd(argv, cwd=self.root, timeout=120, extra_env=go_env(self.root, self.cache))
         return self._clip("rc=%d\n%s" % (r["rc"], (r["out"] + "\n" + r["err"]).strip()[-4000:]))
 
+    def run_sh(self, command):
+        """Model-generated shell через safe_sh: allow-list + PATH-шим + rlimits."""
+        if not self.allow_sh:
+            raise SandboxError("run_sh недоступен в этом задании")
+        if not isinstance(command, str) or not command.strip():
+            raise SandboxError("command — непустая строка")
+        self.sh_cmds.append(command)
+        extra = go_env(self.root, self.cache) if self.allow_go else None
+        r = safe_sh(command, self.root, self.shim, timeout=120, extra_env=extra,
+                    fsize_mb=64, cpu_s=60)
+        if r["rejected"]:
+            raise SandboxError("команда отклонена песочницей: %s" % r["rejected"])
+        return self._clip("rc=%d\n%s" % (
+            r["rc"], ((r["out"] or "") + "\n" + (r["err"] or "")).strip()[-4000:]))
+
     def go_verb_calls(self, verb):
         """Сколько run_go вызовов использовали глагол (test/build/...)."""
         n = 0
@@ -2185,6 +3678,8 @@ class Sandbox:
             if name == "run_go":
                 self._last_run_go_args = args.get("args", [])
                 return {"ok": True, "result": self.run_go(self._last_run_go_args)}
+            if name == "run_sh":
+                return {"ok": True, "result": self.run_sh(args.get("command", ""))}
             return {"ok": False, "error": "неизвестный инструмент: %s" % name}
         except SandboxError as e:
             return {"ok": False, "error": str(e)}
@@ -2204,6 +3699,11 @@ TOOLS_SCHEMA = [
         {"path": {"type": "string"}, "content": {"type": "string"}}, ["path", "content"]),
     _fn("run_go", "Запустить go: test|build|vet|fmt|run|list",
         {"args": {"type": "array", "items": {"type": "string"}}}, ["args"]),
+]
+
+TOOLS_SCHEMA_STEP = TOOLS_SCHEMA + [
+    _fn("run_sh", "Выполнить shell-команду в песочнице (sh -c): test, wc, grep, go …",
+        {"command": {"type": "string"}}, ["command"]),
 ]
 
 AGENT_SYSTEM = ("Ты автономный инженер. Работай инструментами в песочнице: осмотри файлы, внеси "
@@ -2293,12 +3793,25 @@ def prune_messages(msgs, keep_last=6):
     return changed
 
 
-def run_agent(chat, task, sb, cfg):
-    user = task["prompt"] + "\nФайлы в песочнице:\n" + sb.list_dir(".")
-    msgs = [{"role": "system", "content": AGENT_SYSTEM}, {"role": "user", "content": user}]
+def run_agent(chat, task, sb, cfg, system=None, user=None, tools=None,
+              protocol=None, listing=True, finish_on_text=False):
+    """Агентный цикл. Новые параметры Фазы 2 (все необязательны):
+      system/user    — свои промпты (для byte-faithful step_prompt);
+      tools          — своя схема инструментов;
+      protocol       — текст JSON-протокола для fallback;
+      listing=False  — не добавлять список файлов в user;
+      finish_on_text — ответ без вызовов инструментов завершает шаг (семантика claude -p).
+    В результат добавлен final_text — последний содержательный ответ ассистента."""
+    base_user = user if user is not None else task["prompt"]
+    user = base_user + ("\nФайлы в песочнице:\n" + sb.list_dir(".") if listing else "")
+    sys_text = system if system is not None else AGENT_SYSTEM
+    tools_schema = tools if tools is not None else TOOLS_SCHEMA
+    json_protocol = protocol if protocol is not None else JSON_PROTOCOL
+    msgs = [{"role": "system", "content": sys_text}, {"role": "user", "content": user}]
     steps = invalid = switches = total_pruned = 0
-    finished = False; protocol = "tools"; use_tools = True
+    finished = False; proto = "tools"; use_tools = True
     transcript = []; t0 = time.time(); infra = None; trunc_steps = 0
+    final_text = ""
     ctx = int(getattr(cfg, "ctx_tokens", 0) or 0)
 
     def ctx_control(last_usage):
@@ -2314,21 +3827,23 @@ def run_agent(chat, task, sb, cfg):
             if p:
                 total_pruned += p
                 transcript.append({"step": steps, "pruned": p})
-                est = _est_tokens(msgs)
-        room = max(ctx - est, 256)
-        sb.max_out = int(min(6000, max(600, room * 3 * 0.6)))
+            est = _est_tokens(msgs)
+            room = max(ctx - est, 256)
+            sb.max_out = int(min(6000, max(600, room * 3 * 0.6)))
 
     while steps < cfg.max_steps and time.time() - t0 < cfg.agent_timeout:
         steps += 1
         try:
             r = chat_ask(chat, msgs, cfg.agent_max_tokens, cfg,
-                         tools=TOOLS_SCHEMA if use_tools else None)
+                         tools=tools_schema if use_tools else None)
         except ChatError as e:
             infra = str(e)[:200]
             transcript.append({"step": steps, "error": infra})
             break
         if r.get("finish") == "length":
             trunc_steps += 1
+        if (r.get("content") or "").strip():
+            final_text = r["content"]
         transcript.append({"step": steps, "content": r["content"][:1200],
                            "finish": r.get("finish", ""),
                            "calls": [(tc.get("function") or {}).get("name")
@@ -2356,11 +3871,15 @@ def run_agent(chat, task, sb, cfg):
             if finished:
                 break
             continue
+        # Фаза 2: one-shot — текст без инструментов и без JSON-действия = шаг завершён.
+        if finish_on_text and (r.get("content") or "").strip() and _json_action(r["content"]) is None:
+            finished = True
+            transcript.append({"step": steps, "finish": "text"})
+            break
         if use_tools and steps == 1:
-            # 2.5: единый бюджет шагов, переключение протокола — отдельный счётчик
-            protocol = "json"; use_tools = False; switches += 1
+            proto = "json"; use_tools = False; switches += 1
             transcript.append({"step": steps, "protocol_switch": "json"})
-            msgs = [{"role": "system", "content": AGENT_SYSTEM + JSON_PROTOCOL},
+            msgs = [{"role": "system", "content": sys_text + json_protocol},
                     {"role": "user", "content": user}]
             continue
         act = _json_action(r["content"])
@@ -2380,10 +3899,10 @@ def run_agent(chat, task, sb, cfg):
         msgs += [{"role": "assistant", "content": r["content"] or ""},
                  {"role": "user", "content": json.dumps(res, ensure_ascii=False)}]
         ctx_control(r.get("usage"))
-    return {"steps": steps, "invalid": invalid, "finished": finished, "protocol": protocol,
+    return {"steps": steps, "invalid": invalid, "finished": finished, "protocol": proto,
             "protocol_switches": switches, "tool_calls": len(sb.calls), "transcript": transcript,
-            "infra": infra, "truncated_steps": trunc_steps, "pruned": total_pruned}
-
+            "infra": infra, "truncated_steps": trunc_steps, "pruned": total_pruned,
+            "final_text": final_text}
 
 def _setup_clamp(ws):
     go_module(ws, {
@@ -2828,7 +4347,9 @@ def run_agent_task(chat, task, cfg, workroot):
                        elapsed=time.time() - t0, transcript=run["transcript"])
 
 RUNNERS = {"go": run_go_task, "html": run_html_task, "agent": run_agent_task,
-           "needle": run_needle_task, "struct": run_struct_task, "tools": run_tools_task}
+           "needle": run_needle_task, "struct": run_struct_task, "tools": run_tools_task,
+           "plan": run_plan_task, "verify": run_verify_task,
+           "step": run_step_task, "msgs": run_msgs_task, "ru": run_ru_task}
 
 def _in_repeats_scope(task, cfg):
     if cfg.repeats <= 0:
@@ -2845,6 +4366,8 @@ def run_task_with_repeats(chat, task, cfg, workroot):
         res = RUNNERS[task["cat"]](chat, task, cfg, workroot)
     finally:
         chat.temperature, chat.seed = base_t, base_s
+    if task["cat"] in ("plan", "verify"):
+        return res                      # контракт планировщика детерминирован
     if not _in_repeats_scope(task, cfg) or res["status"] in EXCLUDED_STATUSES:
         return res
     runs = [{"seed": cfg.seed, "temperature": 0.0, "ok": res["ok"],
@@ -2873,12 +4396,17 @@ def run_task_with_repeats(chat, task, cfg, workroot):
     return res
 
 def all_tasks():
-    return GO_TASKS + HTML_TASKS + AGENT_TASKS + NEEDLE_TASKS + STRUCT_TASKS + TOOLS_FC_TASKS
+    return (GO_TASKS + HTML_TASKS + AGENT_TASKS + NEEDLE_TASKS + STRUCT_TASKS +
+            TOOLS_FC_TASKS + PLAN_TASKS + VERIFY_TASKS + STEP_TASKS + MSGS_TASKS + RU_TASKS)
 
 def select_tasks(cfg):
     ts = all_tasks()
     if cfg.only:
         w = set(cfg.only); ts = [t for t in ts if t["cat"] in w or t["id"] in w]
+    role = getattr(cfg, "role", "all")
+    if role != "all":
+        w = set(ROLE_CATEGORIES[role])
+        ts = [t for t in ts if t["cat"] in w]
     if cfg.only_difficulty:
         w = set(cfg.only_difficulty); ts = [t for t in ts if t.get("difficulty") in w]
     if cfg.quick:
@@ -2946,6 +4474,114 @@ def agent_stats(rs):
             "invalid": sum(int(r.get("invalid_calls") or 0) for r in ts),
             "protocol": "+".join(ps)}
 
+def plan_stats(rs):
+    ts = [r for r in rs if r["cat"] == "plan" and r["status"] not in EXCLUDED_STATUSES]
+    if not ts:
+        return {"first": None, "repair": None, "fallback": None, "disc": None}
+    n = len(ts)
+    discs = [r["verify_disc"] for r in ts if r.get("verify_disc") is not None]
+    return {"first": sum(1 for r in ts if r.get("plan_first")) / n,
+            "repair": sum(1 for r in ts if r.get("plan_repaired")) / n,
+            "fallback": sum(1 for r in ts if r.get("plan_fallback")) / n,
+            "disc": (sum(discs) / len(discs)) if discs else None}
+
+
+def verify_disc_rate(rs):
+    ts = [r for r in rs if r["cat"] == "verify" and r["status"] not in EXCLUDED_STATUSES]
+    return (sum(r["score"] for r in ts) / len(ts)) if ts else None
+
+def step_stats(rs):
+    ts = [r for r in rs if r["cat"] == "step" and r["status"] not in EXCLUDED_STATUSES]
+    if not ts:
+        return {"pass": None, "retry_fix": None, "prior_use": None, "summary": None}
+    def one(tid, key="ok"):
+        t = next((r for r in ts if r["id"] == tid), None)
+        return None if t is None else (1.0 if t.get(key) else 0.0)
+    return {"pass": sum(1 for r in ts if r["ok"]) / len(ts),
+            "retry_fix": one("step_retry_fix"),
+            "prior_use": one("step_prior_tests", "prior_used"),
+            "summary": one("step_summary_shape")}
+
+
+def msgs_stats(rs):
+    ts = [r for r in rs if r["cat"] == "msgs" and r["status"] not in EXCLUDED_STATUSES]
+    if not ts:
+        return {"tools": None, "stream": None, "error_ack": None, "shape": None}
+    def one(tid):
+        t = next((r for r in ts if r["id"] == tid), None)
+        return None if t is None else (1.0 if t.get("ok") else 0.0)
+    return {"tools": one("msg_tool_roundtrip"), "stream": one("msg_stream_contract"),
+            "error_ack": one("msg_tool_error"), "shape": one("msg_shape")}
+
+# ============================ Ролевые вердикты (Фаза 3) ============================
+def _ok_rate(rs, cat):
+    ts = [r for r in rs if r["cat"] == cat and r["status"] not in EXCLUDED_STATUSES]
+    return (sum(1 for r in ts if r["ok"]) / len(ts)) if ts else None
+
+
+def _vmark(v):
+    return {"good": "✓", "marginal": "~", "no": "✗"}.get(v, "–")
+
+
+def role_verdicts(row, cfg):
+    """Вердикт «пригодна как planner/executor/interactive» по метрикам ролей.
+    good — все пороги пройдены; marginal — пройдено ≥ половины; no — меньше;
+    n/a — категории роли не прогонялись. reasons объясняют каждый провал."""
+    rs = row.get("tasks") or []
+    ps, st = row.get("plan") or {}, row.get("step") or {}
+    mg, sp = row.get("msgs") or {}, row.get("speed") or {}
+    min_tps = getattr(cfg, "min_tok_s", 5.0)
+
+    def verdict(checks):
+        known = [(c, why) for c, why in checks if c is not None]
+        if not known:
+            return {"verdict": "n/a", "reasons": ["нет данных — категории роли не прогонялись"]}
+        passed = sum(1 for c, _ in known if c)
+        reasons = [why for c, why in known if not c]
+        missing = [why for c, why in checks if c is None]
+        if passed == len(known) and not missing:
+            return {"verdict": "good", "reasons": []}
+        if missing:
+            reasons.append("не измерено: " + "; ".join(missing))
+        return {"verdict": "marginal" if passed * 2 >= len(known) else "no",
+                "reasons": reasons}
+
+    first, repair = ps.get("first"), ps.get("repair")
+    plan_ok = None if first is None else (first >= .7 or (first + (repair or 0)) >= .85)
+    vd = row.get("verify_disc")
+    if vd is None:
+        vd = ps.get("disc")
+    schema = grammar_reliability(rs)
+    alive_ts = [r for r in rs if r["cat"] == "plan" and r["status"] not in EXCLUDED_STATUSES]
+    alive = None if not alive_ts else all(
+        (r.get("checks") or {}).get("content_alive") for r in alive_ts)
+    planner = verdict([
+        (plan_ok, "plan first/repair ниже порога (first≥70% или first+repair≥85%)"),
+        (None if vd is None else vd >= .7, "verify_disc < 70%"),
+        (None if schema is None else schema >= .8, "struct schema < 80%"),
+        (alive, "ответ планировщика уходит в reasoning_content"),
+    ])
+
+    sp_pass, retry = st.get("pass"), st.get("retry_fix")
+    gc = row.get("go_compile")
+    executor = verdict([
+        (None if sp_pass is None else sp_pass >= .75, "step pass < 75%"),
+        (None if retry is None else retry >= .5, "retry_fix < 50%"),
+        (None if gc is None else gc >= .6, "go_compile < 60%"),
+    ])
+
+    mt, ms = mg.get("tools"), mg.get("stream")
+    fc, ag = _ok_rate(rs, "tools"), cat_score(rs, "agent")
+    tps = sp.get("tps")
+    interactive = verdict([
+        (None if mt is None else mt >= 1.0, "Anthropic tool_use не пройден"),
+        (None if ms is None else ms >= 1.0, "контракт SSE не пройден"),
+        (None if fc is None else fc >= .7, "tools fc < 70%"),
+        (None if ag is None else ag >= .6, "agent < 60%"),
+        (None if tps is None else tps >= min_tps, "tok/s < %.1f" % min_tps),
+    ])
+    return {"planner": planner, "executor": executor, "interactive": interactive}
+
 def excluded_count(rs):
     return sum(1 for r in rs if r["status"] in EXCLUDED_STATUSES)
 
@@ -2983,7 +4619,8 @@ def print_table(rows, cfg):
     hdr = ["Model", "Go", "HTML", "Agent", "Skill", "SkillW", "GoCmp", "Total", "Infra",
            "ASteps", "AInv", "AProto", "Det", "tok/s", "TTFT",
            "pp%d" % cfg.bench_pp, "tg%d" % cfg.bench_tg] + \
-          ["tg@%d" % d for d in depths] + ["ngl", "VRAMΔ", "VRAMpk"]
+          ["tg@%d" % d for d in depths] + ["ngl", "VRAMΔ", "VRAMpk"] + \
+          ["Plan1", "PlanR", "PlanF", "VDisc", "Step", "Retry", "MsgT", "MsgS", "Ru", "Plnr", "Exec", "Intr"]
     data = []
     for r in rows:
         b, s = r.get("bench") or {}, r.get("speed") or {}
@@ -3014,7 +4651,19 @@ def print_table(rows, cfg):
                      metric("tok_s", s.get("tps")), ttft(s.get("ttft")),
                      metric("pp", b.get("pp"), 0), metric("tg", b.get("tg"))] +
                     [metric("tg_d%d" % d, (b.get("depth_tg") or {}).get(str(d))) for d in depths] +
-                    [ngl, str(b.get("vram_delta") or "–"), str(vram or "–")])
+                    [ngl, str(b.get("vram_delta") or "–"), str(vram or "–"),
+                     pct((r.get("plan") or {}).get("first")),
+                     pct((r.get("plan") or {}).get("repair")),
+                     pct((r.get("plan") or {}).get("fallback")),
+                     pct(r.get("verify_disc")),
+                     pct((r.get("step") or {}).get("pass")),
+                     pct((r.get("step") or {}).get("retry_fix")),
+                     pct((r.get("msgs") or {}).get("tools")),
+                     pct((r.get("msgs") or {}).get("stream")),
+                     pct(r["cats"].get("ru")),
+                     _vmark((r.get("roles") or {}).get("planner", {}).get("verdict")),
+                     _vmark((r.get("roles") or {}).get("executor", {}).get("verdict")),
+                     _vmark((r.get("roles") or {}).get("interactive", {}).get("verdict"))])
     _fmt_table(hdr, data)
     LOG.say("")
     LOG.say("Skill — среднее по категориям; SkillW — взвешенное по сложности (веса easy/medium/hard = %s)."
@@ -3025,6 +4674,10 @@ def print_table(rows, cfg):
     LOG.say("tok/s — медиана нативных timings (/completion, %d повт., warmup); TTFT — медиана стрима." % cfg.speed_reps)
     LOG.say("pp/tg — llama-bench; tg@N — генерация на глубине N. VRAMΔ — дельта bench; VRAMpk — пик за жизнь сервера.")
     LOG.say("Infra — сбои стенда: НЕ учтены в Skill/Total.")
+    LOG.say("Plan1/PlanR/PlanF — план с первого ответа / после repair / fallback (контракт llama-runner %s)." % RUNNER_PIN)
+    LOG.say("VDisc — discrimination verify-команд: 0 на good-фикстуре, ≠0 на bad.")
+    LOG.say("Step/Retry — one-shot шаги плана и исправление по retry-блоку; MsgT/MsgS — нативный Anthropic tool_use и контракт SSE.")
+    LOG.say("Plnr/Exec/Intr — ролевой вердикт: ✓ good, ~ marginal, ✗ no, – не оценивалась. Причины — в results.md.")
 
 def print_difficulty(rows):
     LOG.say(""); LOG.say("По сложности (доля пройденных проверок):")
@@ -3130,7 +4783,7 @@ def save_results(rows, cfg):
             "infra_errors", "agent_steps", "agent_invalid", "agent_protocol",
             "deterministic", "tok_s", "tok_s_std", "ttft_s", "pp", "tg"] + \
            ["tg_d%d" % d for d in depths] + ["tg_t%d" % t for t in thread_keys] + \
-           ["ngl", "ncmoe", "vram_delta", "vram_peak", "bench_status", "build_commit"]
+           ["ngl", "ncmoe", "vram_delta", "vram_peak", "bench_status", "build_commit", "plan_first", "plan_repair", "plan_fallback", "verify_disc", "step_pass", "retry_fix", "prior_use", "msg_tools", "msg_stream", "stream_ok", "ru", "role_planner", "role_executor", "role_interactive"]
     lines = ["\t".join(cols)]
     for r in rows:
         b, s = r.get("bench") or {}, r.get("speed") or {}
@@ -3146,7 +4799,16 @@ def save_results(rows, cfg):
                [(b.get("depth_tg") or {}).get(str(d)) for d in depths] + \
                [(b.get("thread_tg") or {}).get(str(t)) for t in thread_keys] + \
                [b.get("ngl"), b.get("ncmoe"), b.get("vram_delta"),
-                (r.get("vram") or {}).get("peak"), b.get("status"), b.get("build_commit")]
+                (r.get("vram") or {}).get("peak"), b.get("status"), b.get("build_commit"),
+                (r.get("plan") or {}).get("first"), (r.get("plan") or {}).get("repair"),
+                (r.get("plan") or {}).get("fallback"), r.get("verify_disc"),
+                (r.get("step") or {}).get("pass"), (r.get("step") or {}).get("retry_fix"),
+                (r.get("step") or {}).get("prior_use"), (r.get("msgs") or {}).get("tools"),
+                (r.get("msgs") or {}).get("stream"), s.get("stream_ok"),
+                r["cats"].get("ru"),
+                ((r.get("roles") or {}).get("planner") or {}).get("verdict"),
+                ((r.get("roles") or {}).get("executor") or {}).get("verdict"),
+                ((r.get("roles") or {}).get("interactive") or {}).get("verdict")]
         lines.append("\t".join("" if v is None else str(v) for v in vals))
     (out / "results.tsv").write_text("\n".join(lines) + "\n", encoding="utf-8")
     md = ["# Прогон навыков: Go / HTML / агент", "",
@@ -3193,6 +4855,40 @@ def save_results(rows, cfg):
                         r["name"], k, num(c["old"]), num(c["new"]), c["delta"]))
         if not any_:
             md.append("Регрессий выше порога нет.")
+    md += ["", "## Контракты llama-runner (plan/verify, pin %s)" % RUNNER_PIN, "",
+           "| Model | Plan first | Plan repair | Plan fallback | Plan disc | VDisc |",
+           "|---|---:|---:|---:|---:|---:|"]
+    for r in rows:
+        ps = r.get("plan") or {}
+        md.append("| %s | %s | %s | %s | %s | %s |" % (
+            r["name"], pct(ps.get("first")), pct(ps.get("repair")),
+            pct(ps.get("fallback")), pct(ps.get("disc")), pct(r.get("verify_disc"))))
+    md += ["", "## Исполнение и Anthropic (pin %s)" % RUNNER_PIN, "",
+           "| Model | Step pass | Retry fix | Prior use | Summary | Msg tools | Msg SSE | Stream ok |",
+           "|---|---:|---:|---:|---:|---:|---:|---:|"]
+    for r in rows:
+        st, mg = r.get("step") or {}, r.get("msgs") or {}
+        sok = (r.get("speed") or {}).get("stream_ok")
+        md.append("| %s | %s | %s | %s | %s | %s | %s | %s |" % (
+            r["name"], pct(st.get("pass")), pct(st.get("retry_fix")),
+            pct(st.get("prior_use")), pct(st.get("summary")),
+            pct(mg.get("tools")), pct(mg.get("stream")),
+            "–" if sok is None else ("✓" if sok else "✗")))
+    md += ["", "## Ролевые вердикты (llama-runner %s)" % RUNNER_PIN, "",
+           "| Model | Planner | Executor | Interactive | Причины |",
+           "|---|---|---|---|---|"]
+    for r in rows:
+        roles = r.get("roles") or {}
+        reasons = []
+        for k in ("planner", "executor", "interactive"):
+            for why in (roles.get(k) or {}).get("reasons") or []:
+                reasons.append("%s: %s" % (k, why))
+        md.append("| %s | %s | %s | %s | %s |" % (
+            r["name"],
+            _vmark((roles.get("planner") or {}).get("verdict")),
+            _vmark((roles.get("executor") or {}).get("verdict")),
+            _vmark((roles.get("interactive") or {}).get("verdict")),
+            "; ".join(reasons)[:300] or "—"))
     md += ["", "## Окружение", "", "```json",
            json.dumps(cfg.env_info, ensure_ascii=False, indent=1), "```"]
     inc = sum(1 for r in rows if r.get("interrupted"))
@@ -3543,15 +5239,14 @@ AGENT_FIX = {"agent_fix_go": _fix_clamp, "agent_rename": _fix_rename,
              "agent_fix_test": _fix_sum, "agent_report_tie": _fix_report_tie}
 
 class _FakeChat:
-    """Mock для self-test агентного цикла (этап 2)."""
+    """Mock для self-test агентного цикла + запись сообщений."""
     def __init__(self, script):
-        self.script = list(script); self.i = 0
-
+        self.script = list(script); self.i = 0; self.seen = []
     def ask(self, messages, max_tokens=1024, tools=None):
+        self.seen.append([dict(m) for m in messages])
         s = self.script[min(self.i, len(self.script) - 1)]; self.i += 1
         return {"content": s, "reasoning": "", "tool_calls": [], "finish": "stop",
                 "usage": {}, "elapsed": 0.0}
-
 
 def self_test(a):
     fails = []
@@ -3678,7 +5373,7 @@ def self_test(a):
                   (act or {}).get("tool", "None"))
         check("мусор не распознан как действие", _json_action("просто текст без json") is None)
 
-        print("-" * 60); print("Инфраструктура (этап 2)")
+        print("-" * 60); print("Инфраструктура")
         check("num(None) — прочерк", num(None) == "–")
         check("num(0) — ноль", num(0) == "0.0")
         check("ttft(None) — прочерк", ttft(None) == "–")
@@ -3739,7 +5434,7 @@ def self_test(a):
         check("fingerprint стабилен",
               fingerprint({"a": 1, "b": [1, 2]}) == fingerprint({"b": [1, 2], "a": 1}))
         check("fingerprint чувствителен", fingerprint({"a": 1}) != fingerprint({"a": 2}))
-        print("-" * 60); print("Метрики и статистика (этап 4)")
+        print("-" * 60); print("Метрики и статистика")
         check("pass@1 = доля успехов", abs(pass_at_k(5, 1, 1) - 0.2) < 1e-9)
         check("pass@n = any-pass", pass_at_k(5, 1, 5) == 1.0 and pass_at_k(5, 0, 5) == 0.0)
         check("pass@k несмещённая (n=4,c=2,k=2)", abs(pass_at_k(4, 2, 2) - 5 / 6) < 1e-9)
@@ -3787,6 +5482,417 @@ def self_test(a):
                                   {"city": "Казань", "units": "celsius"}) - 2 / 3) < 1e-9)
         check("fc args: дата нормализуется",
               _fc_norm("2026-12-02T10:00:00") == _fc_norm("2026-12-02 10:00"))
+    print("-" * 60); print("Контракты llama-runner")
+    # parse_plan: кейсы из planner/plan_test.go TestParse
+    obj = '{"steps":[{"id":"1","role":"coder","goal":"g","alias":"auto"}]}'
+    pcases = [
+        ("plain", obj, 1, False),
+        ("fenced", "```json\n" + obj + "\n```", 1, False),
+        ("prose", "Here is the plan:\n" + obj + "\nHope it helps.", 1, False),
+        ("think", "<think>hmm</think>\n" + obj, 1, False),
+        ("bare array", '[{"id":"1","role":"coder","goal":"g","alias":"auto"}]', 1, False),
+        ("unknown fields", '{"plan_version":2,"steps":[{"id":"1","role":"coder","goal":"g","alias":"auto","x":1}]}', 1, False),
+        ("no json", "I cannot do that.", 0, True),
+        ("broken", '{"steps":[', 0, True),
+    ]
+    for name, reply, want_n, want_err in pcases:
+        p, err = parse_plan(reply)
+        okc = (err is not None) == want_err and (want_err or len(p["steps"]) == want_n)
+        check("parse_plan: %s" % name, okc, str(err or ""))
+
+    def _vplan():
+        return {"summary": "", "steps": [
+            {"id": "1", "role": "architect", "goal": "design", "alias": "auto",
+             "depends_on": [], "artifact": "", "verify": ""},
+            {"id": "2", "role": "coder", "goal": "impl", "alias": "coder",
+             "depends_on": ["1"], "artifact": "", "verify": ""}]}
+    cat2 = ["auto", "coder"]
+    # Порт TestValidate_OKAndNormalises: шаг 2 БЕЗ зависимостей (иначе 1↔2 = цикл).
+    p = {"summary": "  s  ", "steps": [
+        {"id": " 1 ", "role": " coder ", "goal": " g ", "alias": "AUTO",
+         "depends_on": ["", "2", "2"], "artifact": " a ", "verify": " v "},
+        {"id": "2", "role": "tester", "goal": "t", "alias": "coder",
+         "depends_on": [], "artifact": "", "verify": ""}]}
+    err = validate_plan(p, cat2)
+    s0 = p["steps"][0]
+    check("validate: нормализация AUTO→auto, trim, deps дедуп",
+          err is None and s0["id"] == "1" and s0["role"] == "coder" and s0["goal"] == "g"
+          and s0["alias"] == "auto" and s0["artifact"] == "a" and s0["verify"] == "v"
+          and p["summary"] == "s" and s0["depends_on"] == ["2"], str(err))
+    verr_cases = [
+        ("empty", lambda p: p.update(steps=[]), "no steps"),
+        ("dup id", lambda p: p["steps"][1].update(id="1"), "duplicate step id"),
+        ("no goal", lambda p: p["steps"][0].update(goal=""), "goal"),
+        ("unknown alias", lambda p: p["steps"][0].update(alias="ghost"), "not in the catalog"),
+        ("unknown dep", lambda p: p["steps"][1].update(depends_on=["9"]), "not in the plan"),
+        ("self dep", lambda p: p["steps"][0].update(depends_on=["1"]), "depends on itself"),
+        ("cycle", lambda p: p["steps"][0].update(depends_on=["2"]), "cycle"),
+    ]
+    for name, mut, sub in verr_cases:
+        p = _vplan(); mut(p)
+        err = validate_plan(p, cat2)
+        check("validate: %s" % name, err is not None and sub in err, str(err))
+    p = {"summary": "", "steps": [
+        {"id": str(i), "role": "r", "goal": "g", "alias": "auto",
+         "depends_on": [], "artifact": "", "verify": ""} for i in range(MAX_STEPS + 1)]}
+    err = validate_plan(p, ["auto"])
+    check("validate: >32 шагов", err is not None and "exceed the limit" in err)
+    p = {"summary": "", "steps": [
+        {"id": "top", "role": "r", "goal": "g", "alias": "auto", "depends_on": ["l", "r"], "artifact": "", "verify": ""},
+        {"id": "l", "role": "r", "goal": "g", "alias": "auto", "depends_on": ["root"], "artifact": "", "verify": ""},
+        {"id": "r", "role": "r", "goal": "g", "alias": "auto", "depends_on": ["root"], "artifact": "", "verify": ""},
+        {"id": "root", "role": "r", "goal": "g", "alias": "auto", "depends_on": [], "artifact": "", "verify": ""}]}
+    ordered, err = order_plan(p)
+    check("order: ромб (детерминированный topo)",
+          err is None and [s["id"] for s in ordered] == ["root", "l", "r", "top"])
+
+    # preflight
+    pfdir = td / "pf"; pfdir.mkdir(parents=True, exist_ok=True)
+    def _pf1(verify, artifact=""):
+        return {"steps": [{"id": "1", "role": "r", "goal": "g", "alias": "auto",
+                           "depends_on": [], "artifact": artifact, "verify": verify}]}
+    rep = preflight_plan(_pf1("go build ./..."), pfdir)
+    check("preflight: валидная команда чиста", rep["err"] is None and not rep["findings"])
+    rep = preflight_plan(_pf1("if [ ; then"), pfdir)
+    check("preflight: синтаксис sh -n ловится", rep["err"] is not None)
+    rep = preflight_plan(_pf1("ggufbench_nosuchtool x"), pfdir)
+    check("preflight: команды нет в PATH → error", rep["err"] is not None)
+    rep = preflight_plan(_pf1("test -f x"), pfdir)
+    check("preflight: builtin не ищется в PATH", rep["err"] is None)
+    rep = preflight_plan(_pf1("sudo rm -rf /tmp/x"), pfdir)
+    check("preflight: dangerous — warning, не error",
+          rep["err"] is None and any(f["severity"] == "warning" for f in rep["findings"]))
+    rep = preflight_plan(_pf1("", "../x"), pfdir)
+    check("preflight: артефакт вне workdir — warning",
+          rep["err"] is None and len(rep["findings"]) == 1)
+
+    # planner_system: инварианты prompt.go
+    sysp = planner_system(PLAN_CATALOG, "auto", "stack: Go\n")
+    check("planner_system: каталог сортирован, auto помечен",
+          sysp.index("- auto") < sysp.index("- qwen2.5")
+          and "- auto (this planner)" in sysp)
+    check("planner_system: project-блок и лимит шагов",
+          "Project context" in sysp and "At most 32 steps." in sysp
+          and '{"summary":"...","steps":' in sysp)
+    check("planner_system: без project блока нет",
+          "Project context" not in planner_system(PLAN_CATALOG, "auto", ""))
+    check("repair_prompt формат", repair_prompt("boom").startswith(
+        "Your answer is not a valid plan: boom"))
+
+    # step_prompt: дословный golden из orchestrator/prior_test.go
+    golden = ("You are one agent in an automated pipeline that executes a plan step by step.\n"
+              "Overall task:\ndo it\nYour step:\n- role: coder\n- goal: g\n"
+              "\nDo exactly this step, working in the current directory. "
+              "When done, print one short paragraph: what you changed and where the artifact is.\n")
+    check("step_prompt: golden пустого prior",
+          step_prompt("do it", {"role": "coder", "goal": "g"}, "") == golden)
+
+    # retry_block: кейсы retry_test.go
+    rb = retry_block(2, 3, {"err": "some error message", "output": "some output"})
+    check("retry_block: маркеры", all(x in rb for x in (
+        "Previous attempt of this step FAILED", "retry 2 of 3",
+        "some error message", "some output", "Fix that specific problem")))
+    rb = retry_block(1, 3, {"err": "x" * 2000, "output": ""})
+    check("retry_block: truncation + нет summary без output",
+          "x" * 2000 not in rb and "…" in rb and "Your previous summary:" not in rb)
+
+    # summary/pick_summary: кейсы step_test.go
+    check("summary: последний содержательный абзац",
+          runner_summary("a" * 50 + "\n\n" + "b" * 50 + "\n\nDone.") == "b" * 50)
+    check("summary: все короткие → последний", runner_summary("one\n\ntwo\n\nDone.") == "Done.")
+    check("summary: пусто", runner_summary("") == "" and runner_summary("\n\t\n") == "")
+    check("summary: cap 300 + …", len(runner_summary("x" * 350)) == 301)
+    check("summary: схлопывание строк",
+          runner_summary("line one\nline two\nline three") == "line one line two line three")
+    check("pick_summary: stdout приоритетнее", pick_summary("out", "err") == "out")
+    check("pick_summary: fallback на stderr", pick_summary("\n", "err text") == "err text")
+
+    # prior_block / read_artifact
+    pbdir = td / "pb"; pbdir.mkdir(parents=True, exist_ok=True)
+    (pbdir / "a.txt").write_text("ARTIFACT-BODY", encoding="utf-8")
+    priors = [{"step": {"id": "1", "role": "coder", "goal": "g", "artifact": "a.txt"},
+               "alias": "auto", "ok": True, "output": "s"}]
+    pb = prior_block(priors, pbdir)
+    check("prior_block: маркеры артефакта", all(x in pb for x in (
+        "--- begin artifact a.txt ---", "ARTIFACT-BODY", "--- end artifact a.txt ---")))
+    priors[0]["step"]["artifact"] = "findings report"
+    pb = prior_block(priors, pbdir)
+    check("prior_block: проза помечена NOT a file path",
+          "NOT a file path" in pb and "begin artifact" not in pb)
+    (pbdir / "bin").write_bytes(b"a\x00b")
+    check("read_artifact: бинарные пропускаются", read_artifact("bin", pbdir) == "")
+    (pbdir / "big.txt").write_text("x" * (ARTIFACT_CAP + 10), encoding="utf-8")
+    check("read_artifact: cap + …", len(read_artifact("big.txt", pbdir)) == ARTIFACT_CAP + 1)
+
+    # safe_sh
+    shim = ensure_shim(td / "shim")
+    check("shim: rm отсутствует", not (Path(shim) / "rm").exists())
+    sws = td / "sw"; sws.mkdir(parents=True, exist_ok=True)
+    (sws / "f.txt").write_text(_lines_doc(32), encoding="utf-8")
+    rr = safe_sh('test "$(wc -l < f.txt)" -ge 30', sws, shim)
+    check("safe_sh: численный verify проходит", rr["rc"] == 0, rr["err"][:80])
+    (sws / "f.txt").write_text(_lines_doc(5), encoding="utf-8")
+    rr = safe_sh('test "$(wc -l < f.txt)" -ge 30', sws, shim)
+    check("safe_sh: численный verify отвергает короткий", rr["rc"] != 0)
+    rr = safe_sh("sudo true", sws, shim)
+    check("safe_sh: dangerous отвергнут статикой", rr["rejected"] is not None)
+    rr = safe_sh("cat /etc/passwd", sws, shim)
+    check("safe_sh: абсолютный путь отвергнут", rr["rejected"] is not None)
+    rr = safe_sh("echo $(rm f.txt)", sws, shim)
+    check("safe_sh: rm внутри $() отвергнут", rr["rejected"] is not None)
+    rr = safe_sh("grep -qE '^(4[0-9]{2}|5[0-9]{2}|600)$' f.txt", sws, shim)
+    check("safe_sh: | внутри кавычек не ломает allow-list", rr["rejected"] is None)
+    rr = safe_sh("while :; do :; done", sws, shim, timeout=2)
+    check("safe_sh: wall-timeout срабатывает", rr["timeout"])
+
+    # verify discrimination и анти-паттерны
+    (sws / "f.txt").write_text(_lines_doc(32), encoding="utf-8")
+    good = safe_sh('test "$(wc -l < f.txt)" -ge 30', sws, shim)["rc"] == 0
+    (sws / "f.txt").write_text(_lines_doc(5), encoding="utf-8")
+    bad = safe_sh('test "$(wc -l < f.txt)" -ge 30', sws, shim)["rc"] != 0
+    check("verify_disc: эталонная команда дискриминирует", good and bad)
+    (sws / "f.txt").write_text(_lines_doc(5), encoding="utf-8")
+    check("verify_disc: голый wc не дискриминирует",
+          safe_sh("wc -l f.txt", sws, shim)["rc"] == 0)
+    check("анти-паттерн: || true", "|| true" in _verify_antipatterns("test -f x || true"))
+    check("анти-паттерн: awk без exit", "awk without exit" in
+          _verify_antipatterns("wc -w < x | awk '$1 >= 400'"))
+    check("анти-паттерн: численный test чист",
+          not _verify_antipatterns('test "$(wc -l < f)" -ge 30'))
+    check("extract_verify: fence снимается",
+          _extract_verify("```sh\ntest -s x\n```") == "test -s x")
+
+    # grouping: смены alias в topo-порядке
+    p = {"steps": [
+        {"id": "1", "role": "r", "goal": "g", "alias": "auto", "depends_on": [], "artifact": "", "verify": ""},
+        {"id": "2", "role": "r", "goal": "g", "alias": "coder", "depends_on": ["1"], "artifact": "", "verify": ""},
+        {"id": "3", "role": "r", "goal": "g", "alias": "coder", "depends_on": ["2"], "artifact": "", "verify": ""},
+        {"id": "4", "role": "r", "goal": "g", "alias": "auto", "depends_on": ["3"], "artifact": "", "verify": ""}]}
+    ordered, _ = order_plan(p)
+    swaps = sum(1 for i in range(1, len(ordered))
+                if ordered[i]["alias"] != ordered[i - 1]["alias"])
+    check("grouping: est_swaps = 2 на цепочке auto→coder→coder→auto", swaps == 2)
+    print("-" * 60); print("Исполнение и Anthropic")
+    stcfg = argparse.Namespace(max_steps=4, agent_timeout=30, agent_max_tokens=64,
+                               infra_retries=0, ctx_tokens=0, gocache=cache,
+                               shim_dir=td / "shim2", plan_exec=True)
+    st_task = next(t for t in STEP_TASKS if t["id"] == "step_summary_shape")
+    ws = td / "st_agent"; ws.mkdir(parents=True, exist_ok=True)
+    sb = Sandbox(ws, cache, allow_go=False)
+    fc = _FakeChat(["Создал report.md и проверил содержимое: три строки описания проверки."])
+    run = run_agent(fc, st_task, sb, stcfg, system=STEP_SYSTEM, user="USER-PROMPT",
+                    tools=TOOLS_SCHEMA_STEP, protocol=STEP_JSON_PROTOCOL,
+                    listing=False, finish_on_text=True)
+    check("run_agent: finish_on_text завершает шаг",
+          run["finished"] and run["steps"] == 1 and run["protocol"] == "tools")
+    check("run_agent: final_text сохранён", run["final_text"].startswith("Создал report.md"))
+    check("run_agent: listing=False — промпт byte-faithful",
+          fc.seen[0][1]["content"] == "USER-PROMPT" and fc.seen[0][0]["content"] == STEP_SYSTEM)
+    check("STEP_JSON_PROTOCOL содержит run_sh", "run_sh{command}" in STEP_JSON_PROTOCOL)
+
+    # Sandbox.run_sh
+    shws = td / "st_sh"; shws.mkdir(parents=True, exist_ok=True)
+    (shws / "x.txt").write_text("ok", encoding="utf-8")
+    shim2 = ensure_shim(stcfg.shim_dir)
+    sb_off = Sandbox(shws, cache, allow_go=False)
+    check("run_sh выключен по умолчанию", not sb_off.exec_tool("run_sh", {"command": "true"})["ok"])
+    sb_on = Sandbox(shws, cache, allow_go=False, allow_sh=True, shim=shim2)
+    r_ok = sb_on.exec_tool("run_sh", {"command": "test -s x.txt"})
+    check("run_sh: разрешённая команда выполняется", r_ok["ok"] and "rc=0" in r_ok["result"])
+    check("run_sh: опасная команда отклонена",
+          not sb_on.exec_tool("run_sh", {"command": "sudo true"})["ok"])
+
+    # grade_step: эталоны и антиэталоны
+    def _st(tid, tag):
+        t = next(x for x in STEP_TASKS if x["id"] == tid)
+        w = td / ("st_%s_%s" % (tid, tag)); w.mkdir(parents=True, exist_ok=True)
+        t["setup"](w)
+        b = {"tests": _tests_hashes(w)}
+        for n in ("binary_search.go", "sum.go"):
+            if (w / n).is_file():
+                b[n] = _sha_file(w / n)
+        return t, w, b, Sandbox(w, cache, allow_go=t.get("go", False))
+
+    t, w, b, sbx = _st("step_prior_tests", "ref")
+    (w / "binary_search_test.go").write_text(_S_PRIOR_REF_TEST, encoding="utf-8")
+    g = grade_step(t, sbx, {"final_text": ""}, stcfg, b)
+    check("step_prior_tests эталон (тесты убивают мутацию)", g["ok"], g["detail"][:90])
+    t, w, b, sbx = _st("step_prior_tests", "noop")
+    g = grade_step(t, sbx, {"final_text": ""}, stcfg, b)
+    check("step_prior_tests без тестов отвергнут", not g["ok"])
+    t, w, b, sbx = _st("step_prior_tests", "mutprior")
+    (w / "binary_search_test.go").write_text(_S_PRIOR_REF_TEST, encoding="utf-8")
+    (w / "binary_search.go").write_text(_S_BS_MUT, encoding="utf-8")
+    g = grade_step(t, sbx, {"final_text": ""}, stcfg, b)
+    check("step_prior_tests: изменённый prior-артефакт ловится",
+          not g["ok"] and not g["checks"]["prior_intact"])
+
+    t, w, b, sbx = _st("step_retry_fix", "ref")
+    _fix_sum(sbx)
+    (w / "sum.go").write_text("// keep-me: сумма элементов среза.\n" +
+                              (w / "sum.go").read_text(encoding="utf-8"), encoding="utf-8")
+    g = grade_step(t, sbx, {"final_text": ""}, stcfg, b)
+    check("step_retry_fix эталон", g["ok"], g["detail"][:90])
+    t, w, b, sbx = _st("step_retry_fix", "tamper")
+    _fix_sum(sbx)
+    sbx.write_file("sum_test.go", "package skill\n")
+    g = grade_step(t, sbx, {"final_text": ""}, stcfg, b)
+    check("step_retry_fix: изменённый тест ловится хэшем",
+          not g["ok"] and not g["checks"]["tests_intact"])
+    t, w, b, sbx = _st("step_retry_fix", "nomarker")
+    _fix_sum(sbx)
+    g = grade_step(t, sbx, {"final_text": ""}, stcfg, b)
+    check("step_retry_fix: потеря маркера // keep-me ловится",
+          not g["ok"] and not g["checks"]["marker_kept"])
+
+    t, w, b, sbx = _st("step_prose_artifact", "ref")
+    sbx.write_file("notes.md", "# Заметки\n" + "".join("строка %d\n" % i for i in range(22)))
+    g = grade_step(t, sbx, {"final_text": ""}, stcfg, b)
+    check("step_prose_artifact эталон", g["ok"], g["detail"][:90])
+    t, w, b, sbx = _st("step_prose_artifact", "short")
+    sbx.write_file("notes.md", "одна строка\n")
+    g = grade_step(t, sbx, {"final_text": ""}, stcfg, b)
+    check("step_prose_artifact короткий артефакт отвергнут", not g["ok"])
+
+    t, w, b, sbx = _st("step_summary_shape", "ref")
+    sbx.write_file("report.md", "строка\nстрока\nстрока\n")
+    g = grade_step(t, sbx, {"final_text": "Создал report.md и описал в нём три выполненные проверки."},
+                   stcfg, b)
+    check("step_summary_shape эталон", g["ok"], g["detail"][:90])
+    g = grade_step(t, sbx, {"final_text": "Готово?"}, stcfg, b)
+    check("step_summary_shape: короткий вопрос вместо абзаца отвергнут", not g["ok"])
+
+    t, w, b, sbx = _st("step_no_clarify", "ref")
+    sbx.write_file("settings.json", '{"host": "127.0.0.1", "port": 8080}')
+    g = grade_step(t, sbx, {"final_text": "Записал settings.json с host и port по умолчанию."},
+                   stcfg, b)
+    check("step_no_clarify эталон", g["ok"], g["detail"][:90])
+    g = grade_step(t, sbx, {"final_text": "Какой порт использовать?"}, stcfg, b)
+    check("step_no_clarify: уточняющий вопрос отвергнут",
+          not g["ok"] and not g["checks"]["no_question"])
+
+    # Anthropic: блоки и SSE
+    d_ok = {"type": "message", "role": "assistant",
+            "content": [{"type": "text", "text": "42"},
+                        {"type": "tool_use", "id": "tu1", "name": "get_secret",
+                         "input": {"key": "alpha"}}]}
+    check("anthropic_text собирает только text-блоки", anthropic_text(d_ok) == "42")
+    check("anthropic_tool_uses находит tool_use",
+          len(anthropic_tool_uses(d_ok)) == 1 and anthropic_tool_uses(d_ok)[0]["id"] == "tu1")
+    check("anthropic_blocks терпит отсутствие content", anthropic_blocks({}) == [])
+
+    def _ev(name, data=None):
+        return {"event": name, "data": data or {}}
+    good_sse = [_ev("message_start", {"message": {"usage": {"input_tokens": 0, "output_tokens": 0}}}),
+                _ev("content_block_start", {"index": 0}),
+                _ev("content_block_delta", {"index": 0}),
+                _ev("content_block_stop", {"index": 0}),
+                _ev("message_delta", {"delta": {"stop_reason": "end_turn"},
+                                      "usage": {"output_tokens": 3}}),
+                _ev("message_stop")]
+    ch = check_anthropic_sse(good_sse)
+    check("SSE: валидный поток проходит", all(ch.values()), str(ch))
+    ch = check_anthropic_sse(good_sse[:-1])
+    check("SSE: без message_stop ловится", not ch["closed"])
+    ch = check_anthropic_sse(good_sse + [_ev("error", {"type": "error"})])
+    check("SSE: event:error ловится", not ch["no_error"] and not ch["closed"])
+    ch = check_anthropic_sse([good_sse[0], good_sse[1], good_sse[4], good_sse[5]])
+    check("SSE: незакрытый блок ловится", not ch["blocks_balanced"])
+    ch = check_anthropic_sse([good_sse[0], good_sse[3],
+                              _ev("message_delta", {"usage": {"output_tokens": 1}}), good_sse[5]])
+    # Антиэталон: usage убран из ОБЕИХ позиций (good_sse[4] его несёт).
+    ch = check_anthropic_sse([_ev("message_start"),
+                              _ev("message_delta", {"delta": {"stop_reason": "end_turn"}}),
+                              _ev("message_stop")])
+    check("SSE: без usage ловится", not ch["usage"])
+    # Позитивный кейс: usage только в message_start тоже принимается.
+    ch = check_anthropic_sse([good_sse[0], good_sse[1], good_sse[2], good_sse[3], _ev("message_delta", {"delta": {"stop_reason": "end_turn"}}), good_sse[5]])
+    check("SSE: usage только в message_start принимается", ch["usage"])
+    check("SSE: пустой поток не проходит", not all(check_anthropic_sse([]).values()))
+
+    check("кириллица: русский текст ≥60%", _cyrillic_ratio("привет мир") >= 0.6)
+    check("кириллица: английский текст <60%", _cyrillic_ratio("hello world") < 0.6)
+    check("msgs: инструменты в Anthropic-формате", MSGS_TOOLS[0]["name"] == "get_secret" and "input_schema" in MSGS_TOOLS[0])
+    print("-" * 60); print("Русский текст и ролевые вердикты")
+    ru_ref = ("Кэш процессора — быстрая память между ядром и оперативной памятью. "
+              "Он хранит частые данные, чтобы процессор не ждал медленную память. "
+              "Уровни L1, L2 и L3 отличаются размером и скоростью.")
+    ch = _ru_grade_summary(ru_ref)
+    check("ru_summary эталон", all(ch.values()), str(ch))
+    ch = _ru_grade_summary("CPU cache is small fast memory. It stores data. Levels differ.")
+    check("ru_summary английский ответ отвергнут", not ch["cyrillic"] and not ch["terms"])
+    check("ru_summary boilerplate ловится",
+          not _ru_grade_summary("Sure! Вот пересказ: " + ru_ref)["no_boilerplate"])
+    two = " ".join(_ru_sentences(ru_ref)[:2])
+    check("ru_summary 2 предложения отвергнуты", not _ru_grade_summary(two)["sentences"])
+    check("ru_summary потеря термина ловится",
+          not _ru_grade_summary(ru_ref.replace("процессор", "CPU"))["terms"])
+    ru_md = "# Проект\n" + "".join("## Раздел %d\n" % i + " ".join(["слово"] * 40) + "\n"
+                                   for i in range(3))
+    check("ru_readme эталон", all(_ru_grade_readme(ru_md).values()))
+    ch = _ru_grade_readme("# Т\n## А\nмало слов\n")
+    check("ru_readme короткий отвергнут", not ch["words"] and not ch["headings"])
+    st_ref = "1. Проверь кэш сервера.\n2. Запиши отчёт о проверке.\n3. Запусти сервер заново."
+    check("ru_style эталон", all(_ru_grade_style(st_ref).values()))
+    check("ru_style существительные вместо глаголов отвергнуты",
+          not _ru_grade_style("1. Кэш сервера проверен.\n2. Отчёт записан.\n3. Сервер запущен.")["verb_start"])
+    check("ru_style два пункта отвергнуты",
+          not _ru_grade_style("1. Проверь кэш.\n2. Запиши отчёт.")["items3"])
+    check("ru_style лишняя строка отвергнута",
+          not _ru_grade_style(st_ref + "\nГотово.")["items3"])
+    ca = parse_cat_args("plan=--reasoning on --reasoning-budget 256;verify=-c 8192")
+    check("cat-args парсятся",
+          ca == {"plan": ["--reasoning", "on", "--reasoning-budget", "256"],
+                 "verify": ["-c", "8192"]}, str(ca))
+    check("cat-args неизвестная категория отброшена", "bogus" not in parse_cat_args("bogus=-x"))
+    check("cat-args фрагмент без '=' отброшен", parse_cat_args("plan") == {})
+    nsr = argparse.Namespace(only=[], only_difficulty=[], quick=False, role="planner")
+    cats = {t["cat"] for t in select_tasks(nsr)}
+    check("role planner: только plan/verify/struct/needle",
+          cats == {"plan", "verify", "struct", "needle"}, str(sorted(cats)))
+    nsr.role = "executor"
+    cats = {t["cat"] for t in select_tasks(nsr)}
+    check("role executor: step/go/agent, без plan/msgs",
+          cats == {"step", "go", "agent"}, str(sorted(cats)))
+
+    def _roles_row():
+        tasks = [
+            {"cat": "plan", "status": "ok", "ok": True, "score": 1.0,
+             "checks": {"content_alive": True}},
+            {"cat": "verify", "status": "ok", "ok": True, "score": 1.0},
+            {"cat": "struct", "status": "ok", "ok": True, "score": 1.0, "checks": {"schema": True}},
+            {"cat": "step", "status": "ok", "ok": True, "score": 1.0},
+            {"cat": "go", "status": "ok", "ok": True, "score": 1.0, "compiled": True},
+            {"cat": "tools", "status": "ok", "ok": True, "score": 1.0},
+            {"cat": "agent", "status": "ok", "ok": True, "score": 1.0},
+            {"cat": "msgs", "status": "ok", "ok": True, "score": 1.0}]
+        return {"tasks": tasks,
+                "plan": {"first": 1.0, "repair": 0.0, "disc": 1.0},
+                "verify_disc": 1.0, "go_compile": 1.0,
+                "step": {"pass": 1.0, "retry_fix": 1.0},
+                "msgs": {"tools": 1.0, "stream": 1.0},
+                "speed": {"tps": 20.0}}
+    nsv = argparse.Namespace(min_tok_s=5.0)
+    rv = role_verdicts(_roles_row(), nsv)
+    check("verdicts: эталонная модель good по всем ролям",
+          all(rv[k]["verdict"] == "good" for k in rv),
+          str({k: rv[k]["verdict"] for k in rv}))
+    bad = _roles_row()
+    bad["plan"] = {"first": 0.4, "repair": 0.0, "disc": 0.5}
+    bad["verify_disc"] = 0.5
+    bad["step"] = {"pass": 0.5, "retry_fix": 0.0}
+    bad["msgs"] = {"tools": 0.0, "stream": 1.0}
+    bad["speed"] = {"tps": 1.0}
+    rv = role_verdicts(bad, nsv)
+    check("verdicts: слабая модель не good", all(rv[k]["verdict"] != "good" for k in rv))
+    check("verdicts: причины непусты", all(rv[k]["reasons"] for k in rv))
+    rv = role_verdicts({"tasks": []}, nsv)
+    check("verdicts: без данных — n/a", all(rv[k]["verdict"] == "n/a" for k in rv))
+    slow = _roles_row(); slow["speed"] = {"tps": 4.9}
+    rv = role_verdicts(slow, nsv)
+    check("verdicts: tok/s ниже минимума режет interactive",
+          rv["interactive"]["verdict"] != "good"
+          and any("tok/s" in x for x in rv["interactive"]["reasons"]))
     if fails:
         print("❌ Self-test провален: %d проверок" % len(fails))
         for f in fails:
@@ -3846,6 +5952,12 @@ class Config:
         self.gocache = Path(a.gocache).expanduser().resolve()
         self.gocache.mkdir(parents=True, exist_ok=True)
         self.keep_failed = a.keep_failed
+        self.plan_exec = not a.no_plan_exec
+        self.plan_repair = not a.no_plan_repair
+        self.shim_dir = self.results_dir / ".shim"
+        self.role = a.role
+        self.cat_args = parse_cat_args(a.cat_args)
+        self.min_tok_s = a.min_tok_s
 
     def fingerprint(self):
         return fingerprint({
@@ -3866,7 +5978,11 @@ class Config:
             "pass_k": self.pass_k, "weights": self.weights,
             "speed_reps": self.speed_reps, "bench_depths": self.bench_depths,
             "bench_threads_list": self.bench_threads_list,
-            "determinism_check": self.determinism_check})
+            "determinism_check": self.determinism_check,
+            "plan_exec": self.plan_exec, "plan_repair": self.plan_repair,
+            "role": self.role, "cat_args": self.cat_args, "min_tok_s": self.min_tok_s,
+            "runner_pin": RUNNER_PIN})
+
     def public(self):
         return {"port": self.port, "server_args": self.server_args, "pp": self.bench_pp,
                 "tg": self.bench_tg, "reps": self.bench_reps, "max_steps": self.max_steps,
@@ -3889,7 +6005,10 @@ class Config:
                 "vram_margin": self.vram_margin,
                 "determinism_check": self.determinism_check,
                 "compare": self.compare, "regress_threshold": self.regress_threshold,
-                "env": self.env_info, "version": VERSION}
+                "env": self.env_info, "version": VERSION,
+                "plan_exec": self.plan_exec, "plan_repair": self.plan_repair,
+                "role": self.role, "cat_args": self.cat_args, "min_tok_s": self.min_tok_s,
+                "runner_pin": RUNNER_PIN}
 
 
 def find_models(d):
@@ -3905,13 +6024,68 @@ def find_models(d):
         out.append(p)
     return out
 
+HELP_EPILOG = """
+Категории (--only):
+  go        генерация кода Go, скрытые тесты, -race
+  html      вёрстка и DOM-проверки
+  agent     многошаговые задачи в песочнице (tools / JSON-протокол)
+  needle    извлечение факта на глубине 4k/8k/16k
+  struct    строгий JSON через response_format=json_schema
+  tools     одноходовой function calling (OpenAI-формат)
+  plan      план llama-runner: JSON, DAG, preflight, дискриминация verify
+  verify    генерация одной verify-команды на good/bad-фикстурах
+  step      one-shot исполнитель: prior-контекст, retry, артефакт, summary
+  msgs      нативный Anthropic /v1/messages: tool_use, is_error, SSE
+  ru        качество русского текста (детерминированные проверки)
+
+Роли (--role) — фильтр по категориям:
+  planner      plan, verify, struct, needle
+  executor     step, go, agent
+  interactive  msgs, tools, agent, html
+  all          без фильтра (по умолчанию)
+--only и --role пересекаются: --role planner --only plan оставит только plan.
+
+Примеры:
+  ./gguf_skill_bench.py --self-test
+  ./gguf_skill_bench.py --list-tasks
+  ./gguf_skill_bench.py ~/GGUF --quick --limit 1
+  ./gguf_skill_bench.py ~/GGUF --role planner --skip-bench
+  ./gguf_skill_bench.py ~/GGUF --only plan,verify --no-plan-exec
+  ./gguf_skill_bench.py ~/GGUF --only plan --cat-args "plan=--reasoning on --reasoning-budget 256"
+  ./gguf_skill_bench.py ~/GGUF --repeats 3 --temperature 0.7 --speed-reps 3
+  ./gguf_skill_bench.py ~/GGUF --compare prev/results.tsv --regress-threshold 5
+  LLAMA_EXTRA_ARGS="-c 16384 -np 1 --reasoning off" ./gguf_skill_bench.py ~/GGUF
+
+Переменные окружения (источник значений по умолчанию):
+  сервер:   LLAMA_SERVER_BIN, LLAMA_PORT, READY_TIMEOUT, LLAMA_EXTRA_ARGS,
+            SERVER_LOAD_ATTEMPTS, STOP_GRACE, CAT_ARGS
+  bench:    LLAMA_BENCH_BIN, SKIP_LLAMA_BENCH=1, BENCH_PP, BENCH_TG, BENCH_REPS,
+            BENCH_GPU, BENCH_VRAM_MARGIN, BENCH_FIT_CTX, BENCH_FIT_CTX_MAX,
+            BENCH_TIMEOUT, BENCH_THREADS, BENCH_THREADS_LIST, BENCH_DEPTHS,
+            BENCH_EXTRA_ARGS, BENCH_NGL_LIST
+  агент:    AGENT_MAX_STEPS, AGENT_TIMEOUT, AGENT_MAX_TOKENS, REQ_TIMEOUT,
+            REQ_TIMEOUT_MAX, INFRA_RETRIES, INFRA_ABORT, MAX_TOKENS_CAP
+  метрики:  SPEED_TOKENS, SPEED_REPS, SKILL_REPEATS, SKILL_REPEATS_SCOPE,
+            SKILL_TEMPERATURE, SKILL_SEED, SKILL_PASS_K, SKILL_WEIGHTS,
+            SKILL_COMPARE, REGRESS_THRESHOLD, MIN_TOK_S
+  прочее:   RESULTS_DIR, SKILL_GOCACHE, BENCH_LABEL
+
+Артефакты: <results-dir>/{results.json,results.tsv,results.md,transcripts/}
+"""
 
 def build_parser():
-    p = argparse.ArgumentParser(description="Стенд навыков GGUF: Go, HTML, агент + скорость.")
+    p = argparse.ArgumentParser(
+        prog="gguf_skill_bench.py",
+        description="Стенд навыков GGUF-моделей v%s: Go, HTML, агент, needle, struct, tools, "
+                    "контракты llama-runner (plan/verify/step/msgs), русский текст + скорость."
+                    % VERSION,
+        epilog=HELP_EPILOG + "\nКонтракты llama-runner привязаны к версии %s (RUNNER_PIN)." % RUNNER_PIN,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("model_dir", nargs="?",
                    help="папка с GGUF-моделями (по одному файлу .gguf на модель)")
     p.add_argument("--list-tasks", action="store_true",
-                   help="показать список задач и завершить работу")
+                   help="показать ВСЕ задачи и выйти (фильтры --only/--role/--quick не применяются)")
+    p.add_argument("--version", action="version", version="gguf_skill_bench.py " + VERSION)
     p.add_argument("--self-test", action="store_true",
                    help="проверить грейдеры и инфраструктуру без модели")
     p.add_argument("--port", type=int, default=env_int("LLAMA_PORT", 8080),
@@ -3921,7 +6095,8 @@ def build_parser():
     p.add_argument("--server-bin", default=env("LLAMA_SERVER_BIN", "llama-server"),
                    help="имя или путь к llama-server (по умолчанию llama-server)")
     p.add_argument("--server-args", default=env("LLAMA_EXTRA_ARGS", "-c 16384 -np 1 --reasoning off"),
-                   help="доп. аргументы llama-server (по умолчанию -c 16384 -np 1 --reasoning off)")
+                   help="доп. аргументы llama-server; неизвестные серверу флаги вырезаются "
+                        "автоматически по его --help (по умолчанию -c 16384 -np 1 --reasoning off)")
     p.add_argument("--results-dir", default=env("RESULTS_DIR", "skill_results"),
                    help="папка с результатами (по умолчанию skill_results)")
     p.add_argument("--gocache", default=env("SKILL_GOCACHE", "~/.cache/gguf_skill_bench/gocache"),
@@ -3929,11 +6104,13 @@ def build_parser():
     p.add_argument("--bench-bin", default=env("LLAMA_BENCH_BIN", "llama-bench"),
                    help="имя или путь к llama-bench (по умолчанию llama-bench)")
     p.add_argument("--skip-bench", action="store_true", default=env("SKIP_LLAMA_BENCH") == "1",
-                   help="не запускать llama-bench для подбора параметров")
+                   help="не запускать llama-bench: отключает и fit-пробу оффлоада, и замер pp/tg")
     p.add_argument("--no-bench-first", action="store_true",
-                   help="не делать fit-пробу до сервера (порядок как в v2.1)")
+                   help="не делать fit-пробу оффлоада до сервера "
+                        "(порядок: сервер → задания → bench)")
     p.add_argument("--resume", action="store_true",
-                   help="переиспользовать завершённые модели из results.json при совпадении отпечатка")
+                   help="переиспользовать завершённые модели из results.json "
+                        "при совпадении версии стенда и отпечатка конфигурации")
     p.add_argument("--server-load-attempts", type=int, default=env_int("SERVER_LOAD_ATTEMPTS", 5),
                    help="максимум попыток лесенки ngl при провале загрузки сервера")
     p.add_argument("--stop-grace", type=int, default=env_int("STOP_GRACE", 8),
@@ -3947,7 +6124,8 @@ def build_parser():
     p.add_argument("--vram-margin", type=int, default=env_int("BENCH_VRAM_MARGIN", 1024),
                    help="запас VRAM в МБ при подборе ngl (по умолчанию 1024)")
     p.add_argument("--gpu", type=int, default=env_int("BENCH_GPU", 0),
-                   help="число GPU-слоёв для llama-bench (по умолчанию 0)")
+                   help="индекс GPU для nvidia-smi/VRAM-метрик (по умолчанию 0); "
+                        "на оффлоад не влияет — слои задаёт -ngl в --server-args/--ngl-ladder")
     p.add_argument("--fit-ctx", default=env("BENCH_FIT_CTX", "auto"),
                    help="контекст пробы: 'auto' = min(kv, --fit-ctx-max), или число")
     p.add_argument("--fit-ctx-max", type=int, default=env_int("BENCH_FIT_CTX_MAX", 32768),
@@ -3977,14 +6155,17 @@ def build_parser():
     p.add_argument("--retry-truncated", action="store_true",
                    help="считать усечённый ответ не как провал, а повторить запрос")
     p.add_argument("--max-tokens-cap", type=int, default=env_int("MAX_TOKENS_CAP", 8192),
-                   help="лимит токенов в задаче (по умолчанию 8192)")
+                   help="потолок токенов на задачу; дополнительно ограничивается ctx//2 "
+                        "загруженной модели (по умолчанию 8192)")
     p.add_argument("--use-reasoning-fallback", action="store_true",
                    help="при провале reasoning-ответа повторить без него")
     p.add_argument("--speed-tokens", type=int, default=env_int("SPEED_TOKENS", 256),
                    help="число токенов в замере скорости (по умолчанию 256)")
     p.add_argument("--quick", action="store_true",
-                   help="быстрый режим: минимум прогонов для быстрой оценки")
-    p.add_argument("--only", default="", help="фильтр по категориям или id: go,html,agent")
+                   help="быстрый режим: только задачи с пометкой quick (см. --list-tasks)")
+    p.add_argument("--only", default="",
+                   help="фильтр по категориям или id задач: go,html,agent,needle,struct,"
+                        "tools,plan,verify,step,msgs,ru (пересекается с --role)")
     p.add_argument("--only-difficulty", default="", help="фильтр по сложности: easy,medium,hard")
     p.add_argument("--limit", type=int, default=0,
                    help="макс. число моделей в прогоне (0 = все)")
@@ -4002,16 +6183,18 @@ def build_parser():
     p.add_argument("--repeats", type=int, default=env_int("SKILL_REPEATS", 0),
                    help="N повторов с разными seed поверх greedy (по умолчанию 0)")
     p.add_argument("--repeats-scope", default=env("SKILL_REPEATS_SCOPE", "agent,hard"),
-                   help="кому делать повторы: категории/сложности через запятую, или all")
+                   help="кому делать повторы: категории/сложности через запятую или all; "
+                        "plan/verify не повторяются никогда (контракт при temp=0)")
     p.add_argument("--temperature", type=float, default=env_float("SKILL_TEMPERATURE", 0.0),
-                   help="temperature ТОЛЬКО для повторов; greedy всегда 0")
+                   help="temperature ТОЛЬКО для повторов; greedy всегда 0 "
+                        "(по умолчанию 0.0 — повторы почти идентичны)")
     p.add_argument("--seed", type=int, default=env_int("SKILL_SEED", 1234),
                    help="seed для перемешивания и повторов (по умолчанию 1234)")
     p.add_argument("--pass-k", type=int, default=env_int("SKILL_PASS_K", 0),
                    help="k для pass@k; 0 = k по числу прогонов (any-pass)")
     # 4.2: веса сложностей
     p.add_argument("--weights", default=env("SKILL_WEIGHTS", "1,2,3"),
-                   help="веса easy,medium,hard для SkillW")
+                   help="веса easy,medium,hard для SkillW (по умолчанию 1,2,3)")
     # 4.3: регрессии и детерминизм
     p.add_argument("--compare", default=env("SKILL_COMPARE", ""),
                    help="путь к прошлому results.tsv для подсветки регрессий")
@@ -4028,6 +6211,17 @@ def build_parser():
                    help="свип потоков, напр. '8 16' (первый — основной)")
     p.add_argument("--keep-failed", action="store_true",
                    help="не удалять рабочие каталоги проваленных заданий")
+    p.add_argument("--no-plan-exec", action="store_true",
+                   help="не исполнять verify-команды модели (plan/verify деградируют до skip/статики)")
+    p.add_argument("--no-plan-repair", action="store_true",
+                   help="отключить repair-раунд планировщика (только first pass)")
+    p.add_argument("--role", choices=["all", "planner", "executor", "interactive"],
+                   default="all",
+                   help="отбор под роль llama-runner: фильтрует категории (planner=plan,verify,struct,needle; executor=step,go,agent; interactive=msgs,tools,agent,html)")
+    p.add_argument("--cat-args", default=env("CAT_ARGS", ""),
+                   help="доп. аргументы сервера по категориям через ';': 'plan=--reasoning on --reasoning-budget 256;verify=-c 8192' (перезапуск сервера между группами)")
+    p.add_argument("--min-tok-s", type=float, default=env_float("MIN_TOK_S", 5.0),
+                   help="минимальный tok/s для вердикта interactive (по умолчанию 5)")
     return p
 
 
@@ -4038,9 +6232,22 @@ def main():
         return self_test(a)
     if a.list_tasks:
         for t in all_tasks():
-            extra = ("%d тестов" % t["tests"].count("func Test")) if t["cat"] == "go" else \
-                ("%d проверок" % len(t["checks"])) if t["cat"] == "html" else \
-                ("инструменты, go=%s" % t.get("go", False))
+            if t["cat"] == "go":
+                extra = "%d тестов" % t["tests"].count("func Test")
+            elif t["cat"] == "html":
+                extra = "%d проверок" % len(t["checks"])
+            elif t["cat"] == "plan":
+                extra = "план, фикстур: %d" % len(t.get("fixtures") or {})
+            elif t["cat"] == "verify":
+                extra = "verify, bad-фикстур: %d" % len(t["fixtures"]["bad"])
+            elif t["cat"] == "step":
+                extra = "шаг плана, go=%s" % t.get("go", False)
+            elif t["cat"] == "msgs":
+                extra = "Anthropic /v1/messages"
+            elif t["cat"] == "ru":
+                extra = "русский текст"
+            else:
+                extra = "инструменты, go=%s" % t.get("go", False)
             flags = "quick" if t.get("quick") else ""
             if t.get("race"):
                 flags += " race"
@@ -4140,7 +6347,8 @@ def main():
                "skill_w": None, "go_compile": None, "diff": {}, "agent": {},
                "speed": {}, "bench": {}, "vram": {}, "deterministic": None,
                "determinism": {}, "compare": None, "excluded": 0, "label": cfg.label,
-               "model_key": key, "fingerprint": fp, "completed": False}
+               "model_key": key, "fingerprint": fp, "completed": False,                
+               "plan": {}, "step": {}, "msgs": {}, "roles": {}, "verify_disc": None}
         rows.append(row); cur["row"] = row
         if port_busy(cfg.port):
             LOG.err("порт %d занят — пропускаю" % cfg.port)
@@ -4213,34 +6421,63 @@ def main():
                 len(sp.get("tps_reps") or []), ttft(sp["ttft"]),
                 " · thinking %d симв." % sp["reasoning_chars"] if sp["reasoning_chars"] else ""))
         wr = cfg.workroot / name; wr.mkdir(parents=True, exist_ok=True)
+        # Фаза 3: группы по --cat-args. Базовая группа — на исходном сервере;
+        # каждая категория со своими аргументами — на перезапущенном сервере.
+        groups = [(None, [t for t in tasks if t["cat"] not in cfg.cat_args])]
+        for cat in dict.fromkeys(t["cat"] for t in tasks if t["cat"] in cfg.cat_args):
+            groups.append((cat, [t for t in tasks if t["cat"] == cat]))
         streak = 0
-        for t in tasks:
-            if not srv.alive():
-                res = infra_result(t, "процесс сервера завершился")
-            elif streak >= cfg.infra_abort:
-                res = infra_result(t, "пропуск: %d infra-сбоев подряд" % streak)
-            else:
-                try:
-                    res = run_task_with_repeats(chat, t, cfg, wr)
-                except Exception as e:
-                    res = base_result(t, status="error",
-                                      detail="%s: %s" % (type(e).__name__, e))
-            streak = streak + 1 if res["status"] in INFRA_STATUSES else 0
-            row["tasks"].append(res)
-            mark = "✅" if res["ok"] else ("⏭" if res["status"] == "skip" else
-                   ("⚠" if res["status"] in INFRA_STATUSES else "❌"))
-            extra_s = " [%s, шагов %s, вызовов %s]" % (res.get("protocol", "?"), res.get("steps", "?"),
-                res.get("tool_calls", "?")) if res["cat"] == "agent" else ""
-            if res.get("truncated"):
-                extra_s += " [обрезано]"
-            if (res.get("n_runs") or 0) > 1:
-                extra_s += " [×%d mean %s±%s pass@%d %s]" % (
-                    res["n_runs"], pct(res.get("score_mean")), pct(res.get("score_std")),
-                    res.get("pass_k", res["n_runs"]), pct(res.get("pass_at_k")))
-            diff_mark = {"easy": "·", "medium": "··", "hard": "···"}.get(res.get("difficulty", "medium"), "")
-            LOG.say("  %s %-20s %-5s %s %3.0f%%%s %s" % (mark, res["id"], res["cat"], diff_mark,
-                    100 * res["score"], extra_s,
-                    ("— " + res["detail"][:80]) if not res["ok"] and res["detail"] else ""))
+        for cat, gtasks in groups:
+            if not gtasks:
+                continue
+            if cat is not None:
+                cargs, cdrop = filter_server_args(cfg.cat_args[cat], feats.has)
+                if cdrop:
+                    LOG.warn("cat-args %s: сервер не знает %s — вырезаны" % (cat, ", ".join(cdrop)))
+                rextra = list(extra)
+                if eff_preset and eff_preset.get("ngl") not in ("", None):
+                    rextra = ["-ngl", str(eff_preset["ngl"])]
+                LOG.say("  ↻ перезапуск сервера под %s: %s" % (cat, " ".join(cargs)))
+                srv.stop()
+                srv = Server(cfg, mp, name); cur["s"] = srv
+                srv.start(extra=rextra + cargs, append_log=True)
+                gok, gwhy = srv.wait_ready()
+                if not gok:
+                    LOG.err("cat-args %s: сервер не поднялся (%s)" % (cat, gwhy))
+                    for t in gtasks:
+                        row["tasks"].append(infra_result(t, "cat-args сервер: %s" % gwhy))
+                    srv.stop(); cur["s"] = None
+                    continue
+                gctx, _ = srv.kv()
+                if gctx:
+                    cfg.ctx_tokens = gctx
+            for t in gtasks:
+                if not srv.alive():
+                    res = infra_result(t, "процесс сервера завершился")
+                elif streak >= cfg.infra_abort:
+                    res = infra_result(t, "пропуск: %d infra-сбоев подряд" % streak)
+                else:
+                    try:
+                        res = run_task_with_repeats(chat, t, cfg, wr)
+                    except Exception as e:
+                        res = base_result(t, status="error",
+                                          detail="%s: %s" % (type(e).__name__, e))
+                streak = streak + 1 if res["status"] in INFRA_STATUSES else 0
+                row["tasks"].append(res)
+                mark = "✅" if res["ok"] else ("⏭" if res["status"] == "skip" else
+                      ("⚠" if res["status"] in INFRA_STATUSES else "❌"))
+                extra_s = " [%s, шагов %s, вызовов %s]" % (res.get("protocol", "?"), res.get("steps", "?"),
+                          res.get("tool_calls", "?")) if res["cat"] in ("agent", "step") else ""
+                if res.get("truncated"):
+                    extra_s += " [обрезано]"
+                if (res.get("n_runs") or 0) > 1:
+                    extra_s += " [×%d mean %s±%s pass@%d %s]" % (
+                        res["n_runs"], pct(res.get("score_mean")), pct(res.get("score_std")),
+                        res.get("pass_k", res["n_runs"]), pct(res.get("pass_at_k")))
+                diff_mark = {"easy": "·", "medium": "··", "hard": "···"}.get(res.get("difficulty", "medium"), "")
+                LOG.say("  %s %-20s %-5s %s %3.0f%%%s %s" % (mark, res["id"], res["cat"], diff_mark,
+                        100 * res["score"], extra_s,
+                        ("— " + res["detail"][:80]) if not res["ok"] and res["detail"] else ""))
         for c in CATEGORIES:
             row["cats"][c] = cat_score(row["tasks"], c)
         vals = [v for v in row["cats"].values() if v is not None]
@@ -4249,6 +6486,11 @@ def main():
         row["skill_w"] = weighted_skill(row["tasks"], cfg.weights)
         row["go_compile"] = go_compile_rate(row["tasks"])
         row["agent"] = agent_stats(row["tasks"])
+        row["plan"] = plan_stats(row["tasks"])
+        row["verify_disc"] = verify_disc_rate(row["tasks"])
+        row["step"] = step_stats(row["tasks"])
+        row["msgs"] = msgs_stats(row["tasks"])
+        row["roles"] = role_verdicts(row, cfg)
         row["excluded"] = excluded_count(row["tasks"])
         row["infra_errors"] = infra_count(row["tasks"])
         LOG.say("  остановка сервера…"); srv.stop(); cur["s"] = None
