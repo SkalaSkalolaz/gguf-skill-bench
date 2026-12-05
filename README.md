@@ -2,10 +2,13 @@
 
 A benchmark suite for local GGUF models. It runs a fixed battery of **Go**,
 **HTML**, **agent** (tool-calling / code-fixing), **needle-in-a-haystack**,
-**structured-output** and **function-calling** tasks against a model served by
-[`llama-server`](https://github.com/ggml-org/llama.cpp), then scores each task
-with built-in graders and reports a skill score, a difficulty-weighted score,
-generation speed (tok/s, TTFT) and `llama-bench` numbers.
+**structured-output**, **function-calling**, **planning**, **verify-command
+generation**, **one-shot execution** and **Russian-text quality** tasks against
+a model served by [`llama-server`](https://github.com/ggml-org/llama.cpp),
+then scores each task with built-in graders and reports a skill score, a
+difficulty-weighted score, generation speed (tok/s, TTFT) and `llama-bench`
+numbers. It can also **rank models for a given llama-runner profile**
+(root/auto/author/coder/deep) and emit a ready-to-paste config snippet.
 
 The whole thing is a single dependency-free Python 3 script — no pip install
 required.
@@ -21,15 +24,18 @@ For every `.gguf` file in the model directory it:
    `--fit-target` probe or by walking an ngl ladder.
 3. Measures **speed**: native `/completion` timings (warmup + median over
    `--speed-reps`) and streaming TTFT.
-4. Runs the **task battery** (Go, HTML, agent, struct, tools, needle) and
-   grades each answer with a local grader — no API, no network.
+4. Runs the **task battery** (Go, HTML, agent, struct, tools, needle, plan,
+   verify, step, ru) and grades each answer with a local grader — no API, no
+   network.
 5. Runs **`llama-bench`** for prompt/token throughput at configurable depths
    and thread counts, and samples peak VRAM.
 6. Optionally checks **determinism** (two identical `temp=0` requests) and
    compares against a previous run to flag regressions.
 
 Results are written after every model to `results.json`, `results.tsv` and
-`results.md`, plus per-task transcripts in `transcripts/`.
+`results.md`, plus per-task transcripts in `transcripts/`. In `--profile`
+mode it also writes `recommendation.json` with a ranked shortlist and a
+config snippet to paste into your llama-runner config.
 
 ## Requirements
 
@@ -41,25 +47,33 @@ Results are written after every model to `results.json`, `results.tsv` and
 - **Go toolchain** (`go`, `gofmt`) to run the Go and agent tasks. Without it,
   those categories are skipped with a warning.
 - `nvidia-smi` is optional — only used to sample VRAM and pick GPU layers.
+- For `--profile` mode: a llama-runner config file
+  (`--runner-config`, default `~/.config/llama-runner/config.json`) with the
+  profile you want to select a model for.
 
 ## Quick start
 
 ```bash
-# sanity check the graders and infrastructure (no model needed)
+# sanity check the graders, contracts and profile logic (no model needed)
 ./gguf_skill_bench.py --self-test
 
 # list the built-in tasks
 ./gguf_skill_bench.py --list-tasks
 
-# full run against a model directory
+# full run against a model directory (general capability analysis)
 ./gguf_skill_bench.py ~/GGUF
 
 # quick run, custom server args, labelled results
-LLAMA_EXTRA_ARGS="-c 16384 -np 1 --reasoning off" \
+LLAMA_EXTRA_ARGS="-c 32768 --parallel 1 --reasoning off" \
 ./gguf_skill_bench.py ~/GGUF --quick --label "run A"
 
-# only Go and agent tasks, capped at 10 agent steps
-./gguf_skill_bench.py ~/GGUF --only go,agent --max-steps 8
+# general run over several dirs, capped at 3 models
+./gguf_skill_bench.py ~/GGUF ~/more-models --quick --limit 3
+
+# select a model for a llama-runner profile
+./gguf_skill_bench.py ~/GGUF --profile coder
+./gguf_skill_bench.py ~/GGUF --profile auto --runner-config /path/config.json
+./gguf_skill_bench.py ~/GGUF --profile deep --resume
 ```
 
 ## Task categories
@@ -71,22 +85,38 @@ LLAMA_EXTRA_ARGS="-c 16384 -np 1 --reasoning off" \
 | `agent` | Multi-step tool use: read/edit files, run `go test`, fix bugs | sandbox + grader |
 | `struct` | Return strictly schema-valid JSON (`response_format=json_schema`) | JSON-Schema validation |
 | `tools` | Single-call function calling with correct tool + arguments | tool/arg matching |
-| `needle` | Retrieve a fact from a long context | exact-match |
+| `needle` | Retrieve a fact from a long context (4k…128k tokens) | exact-match |
+| `plan` | llama-runner plan: JSON, DAG, preflight, verify-discrimination | plan coverage |
+| `verify` | Generate a verify-command on good/bad fixtures | tool/arg matching |
+| `step` | One-shot execution: prior-context, retry, artifact, summary | grader |
+| `ru` | Quality of Russian-language text | grader |
 
 Categories are filtered with `--only` (comma list of names or task ids) and
 `--only-difficulty` (`easy,medium,hard`).
+
+## Modes
+
+- **General** (no `--profile`) — runs the full task battery against every
+  model and, at the end, prints the best candidate for each llama-runner
+  profile (root/auto/author/coder/deep) over the same runs.
+- **Profile** (`--profile NAME`) — runs only that profile's tasks with the
+  profile's server args (read from your llama-runner config), ranks the
+  models by profile score, and writes `recommendation.json` with a ranked
+  shortlist and a `"model"` snippet for the right config target.
 
 ## Metrics
 
 - **Skill** — mean score across categories that produced a result.
 - **SkillW** — difficulty-weighted score (weights `easy:medium:hard`, default
   `1:2:3`, via `--weights`).
-- **compile_rate** — fraction of Go tasks that compiled.
 - **Repeats** — `--repeats` runs at a non-zero `--temperature` give
   mean±std and an unbiased `pass@k`.
 - **Determinism** — two identical `temp=0` requests; hashes must match.
 - **Speed** — median tok/s (native `/completion`, fallback to streaming) and
   TTFT from streaming.
+- **Profile score** — weighted score + coverage (share of the profile's tasks
+  actually executed) in `--profile` mode; coverage < 100% means the verdict
+  is preliminary (quick/limit/skip).
 - **Regressions** — `--compare previous/results.tsv --regress-threshold 5`
   highlights pp/tg/tok/s drops deeper than the threshold.
 
@@ -95,7 +125,7 @@ Categories are filtered with `--only` (comma list of names or task ids) and
 Every run records a fingerprint and full environment (script version, server
 argv, Go version, GPU/driver, timestamps, raw `llama-bench` rows) in
 `results.json`. Use `--resume` to reuse completed models from a previous run
-when the model file and settings match.
+when the model file, model key and settings match.
 
 ## Configuration
 
@@ -104,15 +134,14 @@ Every flag has an environment-variable override (see `--help`). Highlights:
 | Flag | Default | Meaning |
 |---|---|---|
 | `--port` | `8080` | `llama-server` port |
-| `--server-args` | `-c 16384 -np 1 --reasoning off` | extra `llama-server` args |
+| `--ready-timeout` | `600` | seconds to wait for the server to be ready |
+| `--server-args` | `-c 32768 --parallel 1 --reasoning off` | extra `llama-server` args (appended after profile args in `--profile` mode) |
+| `--runner-config` | `~/.config/llama-runner/config.json` | llama-runner config (required in `--profile` mode) |
 | `--bench-bin` | `llama-bench` | `llama-bench` binary |
-| `--pp` / `--tg` | `512` / `128` | prompt / generation length for `llama-bench` |
 | `--ngl-ladder` | `999 64 48 40 32 24 16 8 0` | GPU-layer ladder to try |
-| `--bench-depths` | `0,4096,8192` | `llama-bench` context depths (`0` = shallow) |
-| `--repeats` | `0` | extra seeded runs over greedy |
-| `--weights` | `1,2,3` | easy:medium:hard weights for SkillW |
+| `--quick` | off | run only tasks marked `quick` |
 | `--limit` | `0` | cap on number of models (`0` = all) |
-| `--shuffle` | off | shuffle models (seed 42) |
+| `--resume` | off | reuse completed models from `results.json` |
 
 Run `./gguf_skill_bench.py --help` for the full, documented list.
 
