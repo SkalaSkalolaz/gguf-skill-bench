@@ -22,6 +22,7 @@ gguf_skill_bench.py — анализ возможностей GGUF-моделе�
 ./gguf_skill_bench.py ~/GGUF --profile coder
 ./gguf_skill_bench.py ~/GGUF --profile auto --runner-config /path/config.json
 ./gguf_skill_bench.py ~/GGUF --bench-bin ~/.local/bin/llama-bench
+./gguf_skill_bench.py ~/GGUF --reasoning on --reasoning-budget 4096
 LLAMA_EXTRA_ARGS="-c 32768 --parallel 1 --reasoning off" ./gguf_skill_bench.py ~/GGUF
 """
 import argparse, datetime, hashlib, json, os, platform, re, shlex, shutil, signal, socket
@@ -29,7 +30,7 @@ import statistics, struct, subprocess, sys, tempfile, textwrap, time, urllib.err
 from html.parser import HTMLParser
 from pathlib import Path
 
-VERSION = "1.1"
+VERSION = "1.2"
 CATEGORIES = ("go", "html", "agent", "needle", "struct", "tools", "plan", "verify", "step", "ru")
 SKIP_STATUSES = {"skip"}
 INFRA_STATUSES = {"infra_error", "error"}
@@ -54,6 +55,7 @@ SERVER_LOAD_ATTEMPTS = 8
 DEFAULT_SERVER_ARGS = "-c 32768 --parallel 1 --reasoning off"
 DEFAULT_RUNNER_CONFIG = "~/.config/llama-runner/config.json"
 DEFAULT_BENCH_BIN = "llama-bench"
+REASONING_MODES = ("on", "off", "auto")
 
 # Пре-токенизаторы, которых может не быть в бинарнике llama.cpp,
 # и совместимые с ними fallback-значения. Ключ — что в GGUF,
@@ -321,7 +323,6 @@ def filter_server_args(args, has):
         i += 1
     return out, dropped
 
-
 def args_ctx(args):
     """Оценка общего ctx из аргументов сервера (-c / --ctx-size)."""
     c = 4096
@@ -338,6 +339,65 @@ def args_ctx(args):
                 pass
     return c
 
+
+def flag_value(args, flag):
+    """Значение флага из списка аргументов (обе формы: '--flag v' и '--flag=v').
+    При нескольких вхождениях побеждает ПОСЛЕДНЕЕ — как в llama-server.
+    None — флага нет или у него нет значения."""
+    out, i = None, 0
+    args = list(args or [])
+    while i < len(args):
+        a = args[i]
+        if a == flag:
+            if i + 1 < len(args) and _is_value(args[i + 1]):
+                out = args[i + 1]; i += 1
+            else:
+                out = ""
+        elif a.startswith(flag + "="):
+            out = a.split("=", 1)[1]
+        i += 1
+    return out
+
+
+def set_flag_value(args, flag, value):
+    """Устанавливает значение флага, вычищая ВСЕ прежние вхождения (обе формы).
+    Дубли не оставляем: полагаться на «последний выигрывает» нельзя — профиль,
+    DEFAULT_SERVER_ARGS и CLI могут дать три разных --reasoning."""
+    out, i, placed = [], 0, False
+    args = list(args or [])
+    while i < len(args):
+        a = args[i]
+        if a == flag:
+            if not placed:
+                out.extend([flag, str(value)]); placed = True
+            i += 1
+            if i < len(args) and _is_value(args[i]):
+                i += 1
+            continue
+        if a.startswith(flag + "="):
+            if not placed:
+                out.extend([flag, str(value)]); placed = True
+            i += 1
+            continue
+        out.append(a); i += 1
+    if not placed:
+        out.extend([flag, str(value)])
+    return out
+
+
+def reasoning_extra_tokens(args):
+    """Сколько токенов добавить к бюджету КАЖДОГО запроса, чтобы thinking
+    не съел ответ. Читает итоговые аргументы сервера (профиль + CLI + дефолт).
+    0 — размышление выключено, бюджет не задан, 0 (отключён) или -1 (без лимита:
+    величина неизвестна, полагаться не на что)."""
+    mode = (flag_value(args, "--reasoning") or "off").strip().lower()
+    if mode == "off":
+        return 0
+    try:
+        n = int(str(flag_value(args, "--reasoning-budget")))
+    except (TypeError, ValueError):
+        return 0
+    return n if n > 0 else 0
 
 OFFLOAD_FLAGS = {"-ngl", "--n-gpu-layers", "--gpu-layers", "-ncmoe", "--n-cpu-moe",
                  "--cpu-moe", "-cmoe"}
@@ -1748,6 +1808,7 @@ class Chat:
         self.model, self.timeout, self.timeout_max = model, timeout, timeout_max
         self.temperature, self.seed = 0.0, SEED
         self.tps = None
+        self.reasoning_extra = 0
 
     def set_tps(self, tps):
         try:
@@ -1773,12 +1834,21 @@ class Chat:
             p["response_format"] = response_format
         return p
 
+    def _budget(self, max_tokens):
+        """Полный бюджет генерации = content-бюджет задачи + место под thinking.
+        llama-server считает max_tokens ОБЩИМ лимитом (reasoning + content):
+        без расширения задача с бюджетом 400 токенов при reasoning-budget 4096
+        вернёт пустой content. Content-бюджет задачи при этом не меняется —
+        сравнимость прогонов сохраняется."""
+        return int(max_tokens) + int(self.reasoning_extra or 0)
+
     def ask(self, messages, max_tokens=1024, tools=None, response_format=None, timeout=None):
         t0 = time.time()
+        mt = self._budget(max_tokens)
         try:
             d = http_json(self.url,
-                          self._payload(messages, tools, max_tokens, response_format),
-                          float(timeout) if timeout else self._timeout(max_tokens))
+                          self._payload(messages, tools, mt, response_format),
+                          float(timeout) if timeout else self._timeout(mt))
         except Exception as e:
             raise ChatError(str(e))
         ch = (d.get("choices") or [{}])[0]
@@ -2947,9 +3017,10 @@ def feature_supports_structured(chat, cfg=None):
     try:
         d = http_json(chat.url, {"model": chat.model,
                                  "messages": [{"role": "user", "content": 'Верни JSON {"ok": true}'}],
-                                 "response_format": rf, "max_tokens": 32,
+                                 "response_format": rf,
+                                 "max_tokens": 32 + int(getattr(chat, "reasoning_extra", 0) or 0),
                                  "temperature": 0.0, "seed": chat.seed, "stream": False},
-                      timeout=60)
+                      timeout=300)
         src = ((d.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
         obj = _extract_json(src)
         ok = obj is not None and validate_json_schema(obj, schema)[0]
@@ -5017,6 +5088,46 @@ def self_test(a):
               and args_ctx([]) == 4096)
         check("ручной оффлоад детектится",
               has_offload_flag(["-ngl", "40"]) and not has_offload_flag(["-c", "16384"]))
+        print("-" * 60); print("Размышление: флаги и бюджеты")
+        check("set_flag_value: замена off → on",
+              set_flag_value(["-c", "32768", "--reasoning", "off"],
+                             "--reasoning", "on")
+              == ["-c", "32768", "--reasoning", "on"])
+        check("set_flag_value: добавление отсутствующего",
+              set_flag_value(["-c", "32768"], "--reasoning-budget", "4096")
+              == ["-c", "32768", "--reasoning-budget", "4096"])
+        check("set_flag_value: форма --flag=value заменяется",
+              set_flag_value(["--reasoning=off", "-ngl", "40"], "--reasoning", "on")
+              == ["--reasoning", "on", "-ngl", "40"])
+        check("set_flag_value: дубли вычищаются",
+              set_flag_value(["--reasoning", "off", "--reasoning=auto", "-c", "8192"],
+                             "--reasoning", "on")
+              == ["--reasoning", "on", "-c", "8192"])
+        check("set_flag_value: отрицательное значение съедается целиком",
+              set_flag_value(["--reasoning-budget", "-1"], "--reasoning-budget", "0")
+              == ["--reasoning-budget", "0"])
+        check("flag_value: последнее вхождение побеждает",
+              flag_value(["--reasoning", "off", "--reasoning", "on"], "--reasoning") == "on")
+        check("flag_value: обе формы и отсутствие",
+              flag_value(["--reasoning=auto"], "--reasoning") == "auto"
+              and flag_value(["-c", "8192"], "--reasoning") is None)
+        check("reasoning_extra: off → 0",
+              reasoning_extra_tokens(["--reasoning", "off", "--reasoning-budget", "4096"]) == 0)
+        check("reasoning_extra: on + 4096 → 4096",
+              reasoning_extra_tokens(["--reasoning", "on", "--reasoning-budget", "4096"]) == 4096)
+        check("reasoning_extra: auto + 2048 → 2048",
+              reasoning_extra_tokens(["--reasoning", "auto", "--reasoning-budget", "2048"]) == 2048)
+        check("reasoning_extra: -1 и 0 → 0",
+              reasoning_extra_tokens(["--reasoning", "on", "--reasoning-budget", "-1"]) == 0
+              and reasoning_extra_tokens(["--reasoning", "on", "--reasoning-budget", "0"]) == 0)
+        check("reasoning_extra: без бюджета → 0",
+              reasoning_extra_tokens(["--reasoning", "on"]) == 0)
+        cb = Chat("http://127.0.0.1:1", "m")
+        check("chat: без размышления бюджет не меняется", cb._budget(400) == 400)
+        cb.reasoning_extra = 4096
+        check("chat: бюджет задачи + место под thinking", cb._budget(400) == 4496)
+        check("chat: таймаут считается от полного бюджета",
+              cb._timeout(cb._budget(400)) >= cb._timeout(400))
         msgs = [{"role": "system", "content": "S"}, {"role": "user", "content": "U"}]
         for i in range(6):
             msgs.append({"role": "assistant", "content": "",
@@ -5566,6 +5677,9 @@ class Config:
         self.results_dir = Path(a.results_dir).expanduser().resolve()
         self.runner_config = Path(a.runner_config).expanduser() if a.runner_config else None
         self.profile = a.profile or ""
+        self.reasoning = (a.reasoning or "").strip().lower()
+        self.reasoning_budget = str(a.reasoning_budget or "").strip()
+        self.reasoning_extra = 0
         self.quick, self.limit = a.quick, a.limit
         self.resume = a.resume
         self.ngl_ladder = [int(x) for x in a.ngl_ladder.split()]
@@ -5602,6 +5716,9 @@ class Config:
                 "go": go_bin() or "", "gocache": str(self.gocache),
                 "race_available": race_available(),
                 "ngl_ladder": self.ngl_ladder, "seed": SEED, "temperature": 0.0,
+                "reasoning": flag_value(self.server_args, "--reasoning") or "",
+                "reasoning_budget": flag_value(self.server_args, "--reasoning-budget") or "",
+                "reasoning_extra_tokens": self.reasoning_extra,
                 "bench_bin": self.bench_bin, "bench_pp": BENCH_PP,
                 "bench_tg": BENCH_TG, "bench_reps": BENCH_REPS,
                 "bench_args": self.bench_extra,
@@ -5629,6 +5746,14 @@ HELP_EPILOG = """
 
 Скорость: llama-bench (pp512/tg128, JSON), запускается до старта сервера;
 аргументы -ngl/-b/-ub/-ctk/-ctv/-fa наследуются из аргументов сервера/профиля.
+
+Размышление (thinking-модели: gpt-oss, Qwen3.8-Flash и др.):
+  --reasoning on|off|auto      перекрывает профиль и дефолт (общий режим: off)
+  --reasoning-budget N         -1 без лимита, 0 отключить, N бюджет токенов
+  При включённом размышлении бюджет КАЖДОГО запроса расширяется на N:
+  llama-server считает max_tokens общим лимитом (reasoning + content),
+  и без расширения ответ целиком уходит в reasoning_content. Content-бюджеты
+  задач не меняются — сравнимость прогонов сохраняется.
 
 Профили (--profile): root, auto, author, coder, deep.
   root   — корневая секция конфига llama-runner;
@@ -5679,6 +5804,14 @@ def build_parser():
     p.add_argument("--server-args", default=env("LLAMA_EXTRA_ARGS", ""),
                    help="аргументы llama-server для общего режима (по умолчанию '%s'); "
                         "в режиме --profile добавляются ПОСЛЕ аргументов профиля" % DEFAULT_SERVER_ARGS)
+    p.add_argument("--reasoning", default=env("LLAMA_REASONING", ""),
+                   help="режим размышлений llama-server: on|off|auto. Перекрывает "
+                        "значение из профиля и дефолта (в общем режиме дефолт 'off'). "
+                        "При включении бюджет каждого запроса расширяется на "
+                        "reasoning-budget, чтобы thinking не съел ответ")
+    p.add_argument("--reasoning-budget", default=env("LLAMA_REASONING_BUDGET", ""),
+                   help="бюджет токенов на размышления: -1 (без лимита), 0 (отключить), "
+                        "N (положительное число). Имеет смысл при --reasoning on|auto")
     p.add_argument("--results-dir", default=env("RESULTS_DIR", "skill_results"),
                    help="папка с результатами (по умолчанию skill_results)")
     p.add_argument("--gocache", default=env("SKILL_GOCACHE", "~/.cache/gguf_skill_bench/gocache"),
@@ -5728,6 +5861,17 @@ def main():
         return 0
     if not a.model_dirs:
         LOG.err("нужен каталог с моделями (или --list-tasks / --self-test)"); return 2
+    rmode = (a.reasoning or "").strip().lower()
+    if rmode and rmode not in REASONING_MODES:
+        LOG.err("--reasoning: ожидается on|off|auto, получено %r" % a.reasoning); return 2
+    rbudget = str(a.reasoning_budget or "").strip()
+    if rbudget:
+        try:
+            if int(rbudget) < -1:
+                raise ValueError
+        except ValueError:
+            LOG.err("--reasoning-budget: ожидается -1, 0 или положительное число, "
+                    "получено %r" % a.reasoning_budget); return 2
     cfg = Config(a)
     for d in cfg.model_dirs:
         if not d.is_dir():
@@ -5771,12 +5915,30 @@ def main():
             except Exception as e:
                 LOG.warn("конфиг llama-runner не читается (%s) — каталог-фикстура" % e)
 
+    # CLI-флаги размышления перекрывают профиль и дефолт (CLI > профиль > дефолт).
+    if cfg.reasoning:
+        cfg.server_args = set_flag_value(cfg.server_args, "--reasoning", cfg.reasoning)
+    if cfg.reasoning_budget:
+        cfg.server_args = set_flag_value(cfg.server_args, "--reasoning-budget",
+                                         cfg.reasoning_budget)
+
     feats = ServerFeatures(cfg.server_bin)
     filtered, dropped = filter_server_args(cfg.server_args, feats.has)
     if dropped:
         LOG.warn("сервер не знает флаги %s — вырезаны из аргументов" % ", ".join(dropped))
     cfg.server_args = filtered
 
+    # Считается ПОСЛЕ фильтрации: вырезанный сервером флаг не должен влиять
+    # на бюджеты запросов.
+    cfg.reasoning_extra = reasoning_extra_tokens(cfg.server_args)
+    eff_mode = (flag_value(cfg.server_args, "--reasoning") or "off").lower()
+    eff_budget = flag_value(cfg.server_args, "--reasoning-budget")
+    if eff_budget and eff_mode == "off":
+        LOG.warn("--reasoning-budget %s задан при --reasoning off — бюджет не используется"
+                 % eff_budget)
+    if eff_mode != "off" and cfg.reasoning_extra == 0:
+        LOG.warn("reasoning=%s без числового бюджета: thinking не ограничен и может "
+                 "съесть ответ (задайте --reasoning-budget N)" % eff_mode)
     if cfg.bench_bin:
         bfeats = ServerFeatures(cfg.bench_bin)
         cfg.bench_extra, bdropped = filter_server_args(
@@ -5813,6 +5975,10 @@ def main():
         "%s=%d" % (c, sum(1 for t in tasks if t["cat"] == c))
         for c in CATEGORIES if any(t["cat"] == c for t in tasks))))
     LOG.say("llama-server: %s %s" % (cfg.server_bin, " ".join(cfg.server_args)))
+    if cfg.reasoning_extra:
+        LOG.say("Размышление: %s, бюджет %s ток. — бюджеты запросов +%d "
+                "(content-бюджеты задач не меняются)"
+                % (eff_mode, eff_budget, cfg.reasoning_extra))
     LOG.say("llama-bench: %s%s" % (cfg.bench_bin or "НЕ НАЙДЕН",
                                    (" " + " ".join(cfg.bench_extra)) if cfg.bench_extra else ""))
     LOG.say("Окружение: %s | драйвер %s" % (cfg.env_info.get("gpu") or "CPU/GPU ?",
@@ -5902,6 +6068,7 @@ def main():
             cfg.token_cap = max(1024, min(TOKEN_CAP, ctx // 2))
         chat = Chat(srv.base, srv.model_id)
         chat.set_tps(sp.get("tg"))
+        chat.reasoning_extra = cfg.reasoning_extra
         wr = cfg.workroot / name; wr.mkdir(parents=True, exist_ok=True)
         streak = 0
         for t in tasks:
