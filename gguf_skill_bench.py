@@ -25,11 +25,11 @@ gguf_skill_bench.py — анализ возможностей GGUF-моделе�
 LLAMA_EXTRA_ARGS="-c 32768 --parallel 1 --reasoning off" ./gguf_skill_bench.py ~/GGUF
 """
 import argparse, datetime, hashlib, json, os, platform, re, shlex, shutil, signal, socket
-import statistics, subprocess, sys, tempfile, textwrap, time, urllib.error, urllib.request
+import statistics, struct, subprocess, sys, tempfile, textwrap, time, urllib.error, urllib.request
 from html.parser import HTMLParser
 from pathlib import Path
 
-VERSION = "1.0"
+VERSION = "1.1"
 CATEGORIES = ("go", "html", "agent", "needle", "struct", "tools", "plan", "verify", "step", "ru")
 SKIP_STATUSES = {"skip"}
 INFRA_STATUSES = {"infra_error", "error"}
@@ -50,11 +50,108 @@ REQ_TIMEOUT = 300
 REQ_TIMEOUT_MAX = 1800
 TOKEN_CAP = 8192
 STOP_GRACE = 8
-SERVER_LOAD_ATTEMPTS = 5
+SERVER_LOAD_ATTEMPTS = 8
 DEFAULT_SERVER_ARGS = "-c 32768 --parallel 1 --reasoning off"
 DEFAULT_RUNNER_CONFIG = "~/.config/llama-runner/config.json"
 DEFAULT_BENCH_BIN = "llama-bench"
 
+# Пре-токенизаторы, которых может не быть в бинарнике llama.cpp,
+# и совместимые с ними fallback-значения. Ключ — что в GGUF,
+# значение — что подставляем через --override-kv.
+PRE_TOKENIZER_FALLBACKS = {
+    "qwen4": "qwen35",
+}
+
+# --- Метаданные GGUF: читаем заголовок сами, без внешних зависимостей ---
+# Типы значений GGUF → размер в байтах (0=UINT8 … 12=FLOAT64).
+_GGUF_FIXED = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+_GGUF_STRING, _GGUF_ARRAY = 8, 9
+
+
+def _gguf_u(f, fmt):
+    n = struct.calcsize(fmt)
+    b = f.read(n)
+    if len(b) != n:
+        raise ValueError("обрезанный заголовок GGUF")
+    return struct.unpack(fmt, b)[0]
+
+
+def _gguf_str(f, wide):
+    n = _gguf_u(f, "<Q" if wide else "<I")
+    if n > (1 << 20):
+        raise ValueError("подозрительная длина строки GGUF")
+    b = f.read(n)
+    if len(b) != n:
+        raise ValueError("обрезанная строка GGUF")
+    return b.decode("utf-8", "replace")
+
+
+def _gguf_skip(f, t, wide):
+    if t == _GGUF_STRING:
+        _gguf_str(f, wide)
+    elif t in _GGUF_FIXED:
+        f.seek(_GGUF_FIXED[t], os.SEEK_CUR)
+    elif t == _GGUF_ARRAY:
+        et = _gguf_u(f, "<I")
+        n = _gguf_u(f, "<Q" if wide else "<I")
+        if et in _GGUF_FIXED:
+            f.seek(n * _GGUF_FIXED[et], os.SEEK_CUR)   # массивы чисел — просто перепрыгиваем
+        else:
+            for _ in range(n):
+                _gguf_skip(f, et, wide)
+    else:
+        raise ValueError("неизвестный тип GGUF: %d" % t)
+
+
+def gguf_metadata_string(path, key, max_kv=4096):
+    """Строковое поле метаданных GGUF. Читает только заголовок и останавливается
+    на найденном ключе (tokenizer.ggml.pre идёт ДО огромного массива tokens).
+    "" — не найдено / не GGUF / битый файл."""
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return ""
+            ver = _gguf_u(f, "<I")
+            if ver not in (1, 2, 3):
+                return ""
+            wide = ver >= 2                       # v1: uint32, v2/v3: uint64
+            _gguf_u(f, "<Q" if wide else "<I")    # tensor_count
+            nkv = _gguf_u(f, "<Q" if wide else "<I")
+            for _ in range(min(nkv, max_kv)):
+                k = _gguf_str(f, wide)
+                t = _gguf_u(f, "<I")
+                if k == key and t == _GGUF_STRING:
+                    return _gguf_str(f, wide)
+                _gguf_skip(f, t, wide)
+    except Exception:
+        return ""
+    return ""
+
+
+def _has_kv_key(args, key):
+    """Задан ли уже --override-kv именно для этого ключа (обе формы флага)."""
+    args = list(args or [])
+    for i, a in enumerate(args):
+        if a == "--override-kv" and i + 1 < len(args):
+            if str(args[i + 1]).startswith(key + "="):
+                return True
+        elif a.startswith("--override-kv="):
+            if a.split("=", 1)[1].startswith(key + "="):
+                return True
+    return False
+
+
+def pretokenizer_override_args(model_path, taken=()):
+    """Per-model аргументы совместимости из метаданных GGUF.
+    Возвращает (args, pre). Пусто, если подмена не нужна или пользователь уже
+    задал tokenizer.ggml.pre вручную (LLAMA_EXTRA_ARGS / --server-args).
+    Когда llama.cpp начнёт понимать 'qwen4' нативно — просто убери строку
+    из PRE_TOKENIZER_FALLBACKS, больше ничего менять не нужно."""
+    pre = gguf_metadata_string(model_path, "tokenizer.ggml.pre")
+    fb = PRE_TOKENIZER_FALLBACKS.get(pre)
+    if not fb or _has_kv_key(taken, "tokenizer.ggml.pre"):
+        return [], pre
+    return ["--override-kv", "tokenizer.ggml.pre=str:" + fb], pre
 
 def env(n, d=""):
     v = os.environ.get(n)
@@ -1494,8 +1591,9 @@ def run_ru_task(chat, task, cfg, workroot):
 
 # ============================ Сервер ============================
 class Server:
-    def __init__(self, cfg, path, alias):
+    def __init__(self, cfg, path, alias, model_args=None):
         self.cfg, self.path, self.alias = cfg, str(path), alias
+        self.model_args = list(model_args or [])
         self.proc = self.logf = None
         self.log_path = Path(cfg.results_dir) / ("%s_server.log" % alias)
         self.props, self.model_id = {}, alias
@@ -1506,7 +1604,8 @@ class Server:
 
     def start(self, extra=None, append_log=False):
         argv = [self.cfg.server_bin, "-m", self.path, "--port", str(self.cfg.port),
-                "--no-webui", "--alias", self.alias] + self.cfg.server_args + (extra or [])
+                "--no-webui", "--alias", self.alias] \
+               + self.cfg.server_args + self.model_args + (extra or [])
         self.logf = open(self.log_path, "a" if append_log else "w", encoding="utf-8")
         if append_log:
             self.logf.write("\n===== повторный запуск: %s =====\n" % " ".join(extra or []))
@@ -1587,7 +1686,55 @@ class Server:
             return int(ctx), int(slots)
         except Exception:
             return 0, 0
+def load_server(cfg, model_path, alias, model_args=None, extra=None, state=None):
+    """Старт llama-server с авто-совместимостью и лесенкой оффлоада.
+    1) пробует как есть (model_args уже содержат --override-kv из метаданных);
+    2) сборка не знает пре-токенизатор → перезапуск с fallback из лога;
+    3) не влезает в VRAM и оффлоад не задан вручную → лесенка -ngl.
+    Возвращает (server, ok, why, model_args_used)."""
+    margs = list(model_args or [])
+    extra = list(extra or [])
 
+    def spawn(args, append_log=False):
+        s = Server(cfg, model_path, alias, model_args=args)
+        if state is not None:
+            state["s"] = s                    # чтобы cleanup по Ctrl+C убил нужный процесс
+        s.start(extra=extra, append_log=append_log)
+        ok, why = s.wait_ready()
+        return s, ok, why
+
+    srv, ok, why = spawn(margs)
+    if ok:
+        return srv, True, why, margs
+
+    # 1) незнакомый пре-токенизатор — лечится override, а не оффлоадом
+    if not _has_kv_key(margs + list(cfg.server_args), "tokenizer.ggml.pre"):
+        detected = _detect_pretokenizer_fallback(srv.tail(200))
+        if detected:
+            LOG.say("  🔧 сервер: неизвестный пре-токенизатор → %s" % " ".join(detected))
+            srv.stop()
+            margs = margs + detected
+            srv, ok, why = spawn(margs, append_log=True)
+            if ok:
+                return srv, True, why, margs
+
+    # 2) память — лесенка -ngl (override сохраняется на каждой ступени)
+    if not has_offload_flag(cfg.server_args):
+        attempts = 0
+        for ngl in cfg.ngl_ladder:
+            if attempts >= SERVER_LOAD_ATTEMPTS:
+                break
+            if ngl >= 999:
+                continue
+            attempts += 1
+            LOG.warn("загрузка не удалась (%s) — пробую -ngl %d (%d/%d)"
+                     % (why, ngl, attempts, SERVER_LOAD_ATTEMPTS))
+            srv.stop()
+            used = margs + ["-ngl", str(ngl)]
+            srv, ok, why = spawn(used, append_log=True)
+            if ok:
+                return srv, True, why, used
+    return srv, False, why, margs
 
 # ============================ Chat ============================
 class ChatError(Exception):
@@ -1699,16 +1846,28 @@ def resolve_bench_bin(name, server_bin):
 
 def bench_args_from_server_args(args):
     """Пробрасывает в llama-bench только параметры, влияющие на скорость:
-    -ngl, -b, -ub, -t, KV-кэш (-ctk/-ctv) и -fa (on/off → 1/0, auto — нет)."""
+    -ngl, -b, -ub, -t, KV-кэш (-ctk/-ctv) и -fa (on/off → 1/0, auto — нет),
+    плюс --override-kv: без него bench не загрузит GGUF с новым пре-токенизатором."""
     mapping = {"-ngl": "ngl", "--n-gpu-layers": "ngl", "--gpu-layers": "ngl",
                "-b": "b", "--batch-size": "b", "-ub": "ub", "--ubatch-size": "ub",
                "-t": "t", "--threads": "t",
                "--cache-type-k": "ctk", "-ctk": "ctk",
                "--cache-type-v": "ctv", "-ctv": "ctv",
                "-fa": "fa", "--flash-attn": "fa"}
-    vals, i = {}, 0
+    vals, ov, i = {}, [], 0
     while i < len(args):
         a = args[i]; flag = a.split("=", 1)[0]
+        if flag == "--override-kv":
+            if "=" in a:
+                v = a.split("=", 1)[1]
+            elif i + 1 < len(args):
+                v = args[i + 1]; i += 1
+            else:
+                v = None
+            if v:
+                ov += ["--override-kv", str(v)]
+            i += 1
+            continue
         if flag in mapping:
             if "=" in a:
                 v = a.split("=", 1)[1]
@@ -1730,8 +1889,25 @@ def bench_args_from_server_args(args):
             out += ["-fa", "1"]
         elif lv in ("off", "0", "disabled"):
             out += ["-fa", "0"]
-    return out
+    return out + ov
 
+def _has_override_kv(args):
+    """Есть ли уже --override-kv в списке аргументов (защита от дубля)."""
+    return any(a == "--override-kv" or a.startswith("--override-kv=") for a in (args or []))
+
+
+def _detect_pretokenizer_fallback(error_text):
+    """Из текста ошибки вытаскивает имя неизвестного пре-токенизатора.
+    Если для него есть fallback в PRE_TOKENIZER_FALLBACKS — возвращает
+    готовый список аргументов, иначе None."""
+    m = re.search(r"unknown pre-tokenizer type:\s*'([^']+)'", error_text or "", re.I)
+    if not m:
+        return None
+    pre = m.group(1)
+    fallback = PRE_TOKENIZER_FALLBACKS.get(pre)
+    if not fallback:
+        return None
+    return ["--override-kv", "tokenizer.ggml.pre=str:" + fallback]
 
 def parse_bench_json(text):
     """JSON-массив llama-bench (-o json) → pp/tg t/s (медиана по записям)."""
@@ -1795,19 +1971,28 @@ def _bench_failure_detail(r):
         r"error|out of memory|cuda|alloc|architecture|unsupported|failed", l, re.I)]
     return " | ".join((key or lines)[-6:])[:400]
 
-def run_llama_bench(cfg, model_path):
+def run_llama_bench(cfg, model_path, model_args=None):
     """llama-bench ДО старта сервера.
-    Фаза 1 — грубая лесенка -ngl вниз до первой ступени, где модель влезает в VRAM.
-    Фаза 2 — подъём с шагом 1 от найденной рабочей ступени до последней рабочей,
-             чтобы не потерять оптимальную точку оффлоада."""
+    model_args — per-model аргументы совместимости (--override-kv), те же,
+    что получит сервер. Если bench их не знает — скорость не измеряем,
+    но прогон заданий НЕ блокируем.
+    Фаза 1 — грубая лесенка -ngl вниз до первой рабочей ступени.
+    Фаза 2 — подъём бинарным поиском до последней рабочей ступени."""
     if not cfg.bench_bin:
         return {"error": "llama-bench не найден (--bench-bin)"}
     base = [cfg.bench_bin, "-m", str(model_path),
             "-p", str(BENCH_PP), "-n", str(BENCH_TG),
             "-r", str(BENCH_REPS), "-o", "json"]
+    model_args = list(model_args or [])
+
+    def kv_ok():
+        if getattr(cfg, "bench_kv_ok", None) is not None:
+            return cfg.bench_kv_ok
+        f = getattr(cfg, "bench_feats", None)
+        return True if f is None else f.has("--override-kv")
 
     def attempt(extra):
-        argv = base + extra
+        argv = base + model_args + extra
         t0 = time.time()
         r = run_cmd(argv, timeout=BENCH_TIMEOUT)
         sp = parse_bench_json(r["out"] or "") if r["rc"] == 0 else {}
@@ -1820,18 +2005,54 @@ def run_llama_bench(cfg, model_path):
                            or "llama-bench без вывода")
             sp["load_error"] = any(m in (r["err"] or "").lower()
                                    for m in BENCH_LOAD_MARKERS)
+            # детект по ПОЛНОМУ stderr, а не по обрезанной выжимке
+            sp["kv_fallback"] = _detect_pretokenizer_fallback(r["err"] or "")
+            if re.search(r"invalid parameter for argument:\s*--override-kv",
+                         r["err"] or ""):
+                cfg.bench_kv_ok = False
+                sp["kv_unsupported"] = True
         return sp, ok
 
-    # дефолт: как сервер (без -ngl = вся модель в VRAM)
-    sp, ok = attempt(cfg.bench_extra)
-    if ok:
-        return sp
-    if _bench_has_ngl(cfg.bench_extra) or not sp.get("load_error"):
-        sp["error"] += " (rc=%s)" % sp.get("rc")
+    def bail(sp, note):
+        sp["error"] = (sp.get("error") or "llama-bench без вывода") + note
+        sp["model_args"] = model_args      # чтобы сервер получил найденный fallback
         return sp
 
+    # сборка bench без --override-kv: замер невозможен, это НЕ ошибка модели
+    if _has_override_kv(model_args) and not kv_ok():
+        return {"error": "llama-bench не знает --override-kv — скорость не измерена",
+                "model_args": model_args, "kv_unsupported": True}
+
+    sp, ok = attempt(cfg.bench_extra)
+    if ok:
+        sp["model_args"] = model_args
+        return sp
+    if sp.get("kv_unsupported"):
+        return bail(sp, " (llama-bench не знает --override-kv)")
+
+    # реактивный fallback: метаданные прочитать не удалось, но stderr сказал
+    if not _has_override_kv(model_args) and not _has_override_kv(cfg.bench_extra):
+        detected = sp.get("kv_fallback") or _detect_pretokenizer_fallback(sp.get("error"))
+        if detected:
+            if not kv_ok():
+                model_args = model_args + detected
+                return bail(sp, " (нужен --override-kv, llama-bench его не знает)")
+            LOG.say("  🔧 llama-bench: неизвестный пре-токенизатор → %s" % " ".join(detected))
+            model_args = model_args + detected
+            sp, ok = attempt(cfg.bench_extra)
+            if ok:
+                sp["model_args"] = model_args
+                return sp
+            if sp.get("kv_unsupported"):
+                return bail(sp, " (llama-bench не знает --override-kv)")
+
+    # лесенка оффлоада имеет смысл только при проблеме памяти, не словаря
+    if (sp.get("kv_fallback") or _bench_has_ngl(cfg.bench_extra)
+            or not sp.get("load_error")):
+        return bail(sp, " (rc=%s)" % sp.get("rc"))
+
     ladder = [n for n in cfg.ngl_ladder if n < 999]
-    upper = 99          # дефолт не влез → верхняя граница = все слои
+    upper = 99
     best, last = None, sp
     for i, n in enumerate(ladder):
         sp, ok = attempt(cfg.bench_extra + ["-ngl", str(n)])
@@ -1847,11 +2068,10 @@ def run_llama_bench(cfg, model_path):
                      % (ladder[i + 1], i + 1, len(ladder)))
     if best is None:
         last["error"] += " (rc=%s)" % last.get("rc")
+        last["model_args"] = model_args
         return last
 
     n_work, sp_best = best
-    # фаза 2: подъём с шагом 1 до последней рабочей ступени (не выше `upper`)
-
     lo, hi = n_work, upper
     while hi - lo > 1:
         mid = (lo + hi) // 2
@@ -1862,11 +2082,10 @@ def run_llama_bench(cfg, model_path):
             hi = mid
     n_work = lo
     if n_work != best[0]:
-        LOG.say("  ⏱ llama-bench: оптимум -ngl %d (лесенка нашла %d)"
-                % (n_work, best[0]))
+        LOG.say("  ⏱ llama-bench: оптимум -ngl %d (лесенка нашла %d)" % (n_work, best[0]))
     else:
-        LOG.say("  ⏱ llama-bench: измерено с -ngl %d (дефолтный оффлоад не влез)"
-                % n_work)
+        LOG.say("  ⏱ llama-bench: измерено с -ngl %d (дефолтный оффлоад не влез)" % n_work)
+    sp_best["model_args"] = model_args
     return sp_best
 
 # ============================ Go: окружение и грейд ============================
@@ -4689,6 +4908,43 @@ def self_test(a):
         check("bench: причина падения из stderr, без '['",
               "failed to load model" in _bench_failure_detail(
                   {"err": "llama_bench: error: failed to load model 'x'\n"}))
+        def _fake_gguf(path, pre):
+            def s(x):
+                b = x.encode("utf-8")
+                return struct.pack("<Q", len(b)) + b
+            buf = b"GGUF" + struct.pack("<I", 3)
+            buf += struct.pack("<Q", 0) + struct.pack("<Q", 3)
+            buf += s("general.architecture") + struct.pack("<I", 8) + s("qwen3moe")
+            buf += s("tokenizer.ggml.scores") + struct.pack("<I", 9)
+            buf += struct.pack("<I", 6) + struct.pack("<Q", 3) + struct.pack("<3f", 1.0, 2.0, 3.0)
+            buf += s("tokenizer.ggml.pre") + struct.pack("<I", 8) + s(pre)
+            Path(path).write_bytes(buf)
+
+        gguf_p = td / "fake.gguf"
+        _fake_gguf(gguf_p, "qwen4")
+        check("gguf: tokenizer.ggml.pre читается из заголовка",
+              gguf_metadata_string(gguf_p, "tokenizer.ggml.pre") == "qwen4")
+        oa, pre = pretokenizer_override_args(gguf_p)
+        check("gguf: qwen4 → --override-kv qwen35",
+              pre == "qwen4" and oa == ["--override-kv", "tokenizer.ggml.pre=str:qwen35"],
+              " ".join(oa))
+        check("gguf: ручной override не дублируется",
+              pretokenizer_override_args(
+                  gguf_p, taken=["--override-kv", "tokenizer.ggml.pre=str:x"])[0] == [])
+        _fake_gguf(gguf_p, "llama3")
+        check("gguf: другие модели не трогаются", pretokenizer_override_args(gguf_p)[0] == [])
+        (td / "notgguf.bin").write_bytes(b"hello world")
+        check("gguf: не-GGUF → пусто",
+              gguf_metadata_string(td / "notgguf.bin", "tokenizer.ggml.pre") == "")
+        check("kv: ключ распознан в обеих формах",
+              _has_kv_key(["--override-kv", "tokenizer.ggml.pre=str:qwen35"], "tokenizer.ggml.pre")
+              and _has_kv_key(["--override-kv=tokenizer.ggml.pre=str:qwen35"], "tokenizer.ggml.pre")
+              and not _has_kv_key(["--override-kv", "tokenizer.ggml.model=str:gpt2"],
+                                  "tokenizer.ggml.pre"))
+        check("bench: --override-kv пробрасывается",
+              bench_args_from_server_args(
+                  ["-ngl", "5", "--override-kv", "tokenizer.ggml.pre=str:qwen35"])
+              == ["-ngl", "5", "--override-kv", "tokenizer.ggml.pre=str:qwen35"])
         c = Chat("http://127.0.0.1:1", "m")
         check("chat: неизвестная скорость → щедрый таймаут", c._timeout(1200) >= 1200)
         c.set_tps(50.0)
@@ -5305,6 +5561,8 @@ class Config:
         self.server_args = shlex.split(a.server_args) if a.server_args else []
         self.bench_bin = resolve_bench_bin(a.bench_bin, a.server_bin)
         self.bench_extra = []
+        self.bench_feats = None
+        self.bench_kv_ok = None
         self.results_dir = Path(a.results_dir).expanduser().resolve()
         self.runner_config = Path(a.runner_config).expanduser() if a.runner_config else None
         self.profile = a.profile or ""
@@ -5527,7 +5785,18 @@ def main():
             LOG.warn("llama-bench не знает флаги %s — вырезаны" % ", ".join(bdropped))
     else:
         LOG.warn("llama-bench не найден — скорость моделей не измеряется (--bench-bin)")
-
+    if cfg.bench_bin:
+        bfeats = ServerFeatures(cfg.bench_bin)
+        cfg.bench_feats = bfeats
+        cfg.bench_extra, bdropped = filter_server_args(
+            bench_args_from_server_args(cfg.server_args), bfeats.has)
+        if bdropped:
+            LOG.warn("llama-bench не знает флаги %s — вырезаны" % ", ".join(bdropped))
+        if "--override-kv" in bdropped:
+            cfg.bench_kv_ok = False
+            LOG.warn("llama-bench без --override-kv: для моделей с новым пре-токенизатором скорость не измеряется, задания прогоняются как обычно")
+    else:
+        LOG.warn("llama-bench не найден — скорость моделей не измеряется (--bench-bin)")
     cfg.env_info = collect_env(cfg)
     fp = cfg.fingerprint()
     models = find_models(cfg.model_dirs)
@@ -5595,8 +5864,14 @@ def main():
             LOG.err("порт %d занят — пропускаю" % cfg.port)
             row["error"] = "порт занят"; cur["row"] = None; save_results(rows, cfg); continue
 
+        # --- Совместимость модели: --override-kv прямо из метаданных GGUF ---
+        model_args, pre = pretokenizer_override_args(mp, taken=cfg.server_args)
+        row["pretokenizer"] = pre
+        if model_args:
+            LOG.say("  🔧 пре-токенизатор '%s' → %s" % (pre, " ".join(model_args)))
+
         # --- Скорость: llama-bench до старта сервера (модель не делит VRAM) ---
-        sp = run_llama_bench(cfg, mp)
+        sp = run_llama_bench(cfg, mp, model_args)
         row["speed"] = sp
         if sp.get("error"):
             LOG.warn("llama-bench: %s" % sp["error"][:140])
@@ -5604,31 +5879,21 @@ def main():
             LOG.say("  ⏱ llama-bench: pp %s t/s · tg %s t/s (%.0fс)" % (
                 num(sp.get("pp")), num(sp.get("tg")), sp.get("elapsed") or 0.0))
 
+        # fallback, найденный по stderr bench, достаётся и серверу
+        bench_args = sp.get("model_args") or []
+        if (_has_kv_key(bench_args, "tokenizer.ggml.pre")
+                and not _has_kv_key(model_args, "tokenizer.ggml.pre")):
+            model_args = list(bench_args)
+
+        # --- Старт сервера: те же model_args + шаблон + лесенка -ngl при нужде ---
         extra = template_arg(cfg.merged_profile, mp) if cfg.merged_profile else []
-        user_offload = has_offload_flag(cfg.server_args)
-        srv = Server(cfg, mp, name); cur["s"] = srv
-        srv.start(extra=extra)
-        ok, why = srv.wait_ready()
-        if not ok and not user_offload:
-            attempts = 0
-            for ngl in cfg.ngl_ladder:
-                if attempts >= SERVER_LOAD_ATTEMPTS:
-                    break
-                if ngl >= 999:
-                    continue
-                attempts += 1
-                LOG.warn("загрузка не удалась (%s) — пробую -ngl %d (%d/%d)"
-                         % (why, ngl, attempts, SERVER_LOAD_ATTEMPTS))
-                srv.stop()
-                srv = Server(cfg, mp, name); cur["s"] = srv
-                srv.start(extra=extra + ["-ngl", str(ngl)], append_log=True)
-                ok, why = srv.wait_ready()
-                if ok:
-                    break
+        srv, ok, why, model_args = load_server(cfg, mp, name, model_args, extra, state=cur)
+        row["model_args"] = model_args
         if not ok:
             LOG.err("не загрузилась: %s" % why); LOG.say(textwrap.indent(srv.tail(8), "     "))
             srv.stop(); cur["s"] = None; cur["row"] = None
             row["error"] = why; save_results(rows, cfg); continue
+
         ctx, slots = srv.kv()
         cfg.ctx_tokens = ctx
         row["ctx_slot"] = ctx
